@@ -1,13 +1,15 @@
 # Forge
 
-A persistent, sandboxed environment around the official, unmodified Claude Code.
+The official, unmodified Claude Code as the front end, with Forge's sandbox, tools and worker around it.
 Personal tool: it runs your own `claude` with your own login and never reads credentials.
 
-    forge                  open the newest session for this project, or start one
-    forge run "fix X"      one prompt, printed
-    forge ls / attach ID   sessions keep running when you detach
-    forge capabilities     MCP servers and skills sessions may be given
+    forge                  the official Claude Code, with Forge's tools and notes
+    forge -c / --resume    any claude flag works
+    forge --bg "fix X"     keep running; forge attach ID, also over ssh -t
+    forge sealed           restricted mode: commands only inside Forge's sandbox
+    forge native           Forge's own lightweight client and daemon
     forge --help           everything else
 
+The first run asks which boundary you want; `forge boundary` shows or changes it.
 Install: `scripts/install.sh`. Previous release: `scripts/rollback.sh`.
-See docs/FORGE_HANDOVER.md for design, evidence and limits.
+See docs/FORGE_HANDOVER.md and docs/COMPATIBILITY.md.

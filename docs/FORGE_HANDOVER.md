@@ -1,4 +1,54 @@
-# Forge handover, 2026-12-14
+# Forge handover, 2026-12-14 (0.3.0)
+
+## 0.3.0: the official client is the front end
+
+`forge` now `exec`s the unmodified interactive `claude` with documented flags (`src/official.rs`):
+`--mcp-config` (Forge's tools) and `--settings` (credential deny rules; SessionStart and Bash hooks).
+Nothing is written to your Claude configuration, and `claude` itself is untouched.
+
+**Why.** Three options were weighed. A, growing the Ratatui client, would chase 166 commands and
+every dialog by hand. B, relaying the client through a Forge PTY, adds a layer that can corrupt the
+screen and is not needed, since `claude --bg` and `claude attach` already give detach and reattach.
+What was built is C without the relay: the official client by default, the old client as `native`.
+No PTY relay was prototyped, for that reason.
+
+**Boundary.** This is a real change in security and is not chosen for you: the first interactive run
+asks, `forge boundary` changes it.
+
+| | standard | sealed |
+|---|---|---|
+| Commands (Bash) | your user, files and network, under Claude Code's permission mode (yours is `auto`) | none; only `run`/`code` in Bubblewrap |
+| Your settings, plugins, custom commands, MCP | loaded | not loaded |
+| Credential deny rules on file tools | added (does not stop a shell command) | added |
+
+Checked live in sealed mode with fake files: a file outside the project and `.env` were unreadable
+through `Read` and through `run`, with no network, no `~/.ssh` and no Bash. Flags that would undo it
+are refused. `/sandbox` can harden the standard mode if `socat` is installed (it is not).
+
+**What is added in each mode.** Standard: the three MCP tools, verified-repair notes, credential deny
+rules, a one-line banner. Recall and the context policy already come from your AutoRouter hooks, so
+Forge adds neither. Model choice is Claude Code's. `ANTHROPIC_*` and `CLAUDE_CODE_*` variables are
+removed from the environment, as before.
+
+**Two workers, one conversation.** The SessionStart hook records which process has a conversation
+and releases the native daemon's worker; the daemon refuses a prompt while that process lives.
+`forge native attach <full id>` adopts a conversation begun in the official client. Two official
+clients are Claude Code's own matter.
+
+**Remote.** `forge --remote-control` or `/rc`. Over SSH: `ssh -t z440 '~/.local/bin/forge attach ID'`
+(`sshd` is installed but not running: `sudo systemctl enable --now ssh`, and prefer key sign-in).
+
+**Tests.** `cargo test` (15 unit, 7 daemon, no allowance); `tests/parity.py BIN` (31 side-by-side
+checks against `claude`, no model call, needs `pip install pyte`); `tests/tui_pty.py` for `native`
+(uses allowance; not rerun for 0.3.0).
+
+**Rollback.** `scripts/rollback.sh 0d15793` (0.2.0) or `e4e0cee` (V1).
+
+**Not verified:** phone connection, SSH from another machine, fast mode, compaction, fork/rewind/export,
+plugin install and update, a broken MCP server, a real plan limit. Token and latency cost of the
+standard mode was not measured; the figures below are the 0.2.0 native client's and do not describe it.
+
+The rest of this document describes the native client and `forge run`.
 
 Forge 0.2.0 (V2) is installed as `~/.local/bin/forge`. Velocity stays frozen at 8f7f966; Forge pins it
 by git revision (`Cargo.toml`) and never edits it. Nothing is pushed; there is no remote.

@@ -6,6 +6,7 @@ mod daemon;
 mod learn;
 mod markdown;
 mod mcp;
+mod official;
 mod profile;
 mod route;
 mod sandbox;
@@ -24,21 +25,27 @@ pub const BUILD: &str = match option_env!("FORGE_BUILD") {
     None => "dev",
 };
 
-const USAGE: &str = "forge: a persistent, sandboxed environment around the official Claude Code
+const USAGE: &str =
+    "forge: the official Claude Code, with Forge's tools, notes and background worker
 
-  forge [DIR]                     open the newest session for this project, or start one
-  forge new [DIR]                 start a new session
-  forge attach ID                 attach to a session
+  forge [CLAUDE ARGS] [PROMPT]    the official interactive client; every claude flag works
+                                  (-c, --resume, --model, --bg, --remote-control, ...)
+  forge remote-control | plugin | mcp | agents | logs | stop ...   claude's own commands
+  forge attach ID                 attach to a background session (also over SSH with ssh -t)
+  forge ls                        Claude's sessions and Forge's
+  forge boundary [standard|sealed]  what sessions may reach; `forge sealed ...` for one launch
+  forge claude [ARGS]             the official claude with nothing added
+
+The lightweight sandboxed client of 0.2:
+  forge native [DIR|attach ID]    Forge's own terminal client and persistent daemon
   forge run [OPTIONS] PROMPT      run one prompt and print the result
-  forge ls                        list sessions
   forge cancel ID | rm ID         stop a turn, or forget a session
   forge status | shutdown         the daemon
   forge doctor                    check the installation and the sandbox
   forge capabilities [refresh | allow NAME [--trusted] | deny NAME]
-                                  MCP servers and skills sessions may be given
-  forge claude [ARGS]             the official claude, unchanged
+                                  what native sessions may be given
 
-Options for new and run: --model NAME|auto, --effort LEVEL, --mode read|edit|ask,
+Options for native and run: --model NAME|auto, --effort LEVEL, --mode read|edit|ask,
 --profile quick|standard|deep|auto, --with NAME,.., --agents off|auto|on,
 --no-code, --allow-billed (models that can use paid usage credits), --json, --session ID";
 
@@ -166,6 +173,100 @@ fn newest(directory: &Path) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
+/// Forge's own terminal client: `[DIR]`, `new`, or `attach ID`, where ID may also be that of a
+/// conversation begun in the official client.
+fn native(args: &[String], here: PathBuf) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("attach") => {
+            let wanted = args.get(1).ok_or("A session ID is required")?;
+            let mut client = Client::connect()?;
+            let id = match find(&mut client, wanted) {
+                Ok(id) => id,
+                Err(error) if wanted.len() != 36 => return Err(error),
+                Err(_) => {
+                    let request = json!({"op": "new", "dir": here, "adopt": wanted});
+                    client.request(&request)?;
+                    wanted.clone()
+                }
+            };
+            interactive(&here, Some(id), &options(&[])?)
+        }
+        Some("new") => {
+            let found = options(&args[1..])?;
+            let directory = found.words.first().map_or(here, PathBuf::from);
+            interactive(&directory, None, &found)
+        }
+        _ => {
+            let found = options(args)?;
+            let directory = found.words.first().map_or(here, PathBuf::from);
+            let existing = if found.request.is_empty() {
+                newest(&directory)?
+            } else {
+                None
+            };
+            interactive(&directory, existing, &found)
+        }
+    }
+}
+
+fn list() -> Result<()> {
+    // A closed pipe, as from `| head`, is not an error.
+    let mut out = std::io::stdout();
+    let claude = official::sessions();
+    if !claude.is_empty() {
+        let _ = writeln!(out, "Claude Code (forge attach ID)");
+        for s in claude {
+            let field = |key: &str| s[key].as_str().unwrap_or("").to_owned();
+            let id = s["id"].as_str().or(s["sessionId"].as_str()).unwrap_or("");
+            let state = s["state"].as_str().or(s["status"].as_str()).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "{:<10} {:<11} {:<10} {}  {}",
+                &id[..id.len().min(8)],
+                field("kind"),
+                state,
+                field("cwd"),
+                markdown::clean(&field("name"))
+            );
+        }
+    }
+    let own = match Client::existing() {
+        Ok(_) => Client::connect()?.sessions()?,
+        Err(_) if state_dir()?.join("sessions").is_dir() => Client::connect()?.sessions()?,
+        Err(_) => Vec::new(),
+    };
+    if !own.is_empty() {
+        let _ = writeln!(out, "Forge native (forge native attach ID)");
+        for s in own {
+            let field = |key: &str| s[key].as_str().unwrap_or("").to_owned();
+            let _ = writeln!(
+                out,
+                "{}  {:<11} {}  {}",
+                &field("id")[..8],
+                field("status"),
+                field("root"),
+                markdown::clean(&field("title"))
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `forge attach ID`: Claude's background session if it has that ID, else a Forge session.
+fn attach(args: &[String], here: PathBuf) -> Result<()> {
+    let wanted = args.first().ok_or("A session ID is required")?;
+    let claudes = official::sessions().iter().any(|s| {
+        ["id", "sessionId", "name"].iter().any(|k| {
+            s[k].as_str()
+                .is_some_and(|v| v.starts_with(wanted.as_str()))
+        })
+    });
+    if !claudes && find(&mut Client::connect()?, wanted).is_ok() {
+        return native(&["attach".into(), wanted.clone()], here);
+    }
+    official::launch(None, ["attach".into(), wanted.clone()].into())
+}
+
 /// One prompt, streamed to standard output. Exit 0 only when the turn succeeded.
 fn headless(options: &Options) -> Result<bool> {
     let prompt = options.words.join(" ");
@@ -265,6 +366,10 @@ fn doctor() -> Result<()> {
         auth["subscriptionType"].as_str().unwrap_or("")
     );
     println!("state    {}", state_dir()?.display());
+    println!(
+        "boundary {}",
+        official::chosen().map_or("not chosen yet", official::Boundary::name)
+    );
     let probe = std::env::temp_dir().join(format!("forge-doctor-{}", std::process::id()));
     std::fs::create_dir_all(&probe)?;
     std::fs::create_dir_all(probe.join(".git"))?;
@@ -335,7 +440,7 @@ fn dispatch() -> Result<bool> {
         "-h" | "--help" | "help" => println!("{USAGE}"),
         "-V" | "--version" => println!("forge {} ({BUILD})", env!("CARGO_PKG_VERSION")),
         "daemon" => daemon::run()?,
-        "mcp" => {
+        "mcp" if rest.iter().any(|a| a == "--root") => {
             let value = |name: &str| {
                 rest.iter()
                     .position(|a| a == name)
@@ -349,6 +454,7 @@ fn dispatch() -> Result<bool> {
                 value("--session").unwrap_or_default(),
                 !flag("--read-only"),
                 !flag("--no-code"),
+                !flag("--interactive"),
             )?;
         }
         "claude" => {
@@ -395,35 +501,36 @@ fn dispatch() -> Result<bool> {
                 learn::repaired(check.ok_or("--check is required")?, files)?
             );
         }
-        "ls" => {
-            for s in Client::connect()?.sessions()? {
-                let field = |key: &str| s[key].as_str().unwrap_or("").to_owned();
-                // A closed pipe, as from `| head`, is not an error.
-                let _ = writeln!(
-                    std::io::stdout(),
-                    "{}  {:<11} {}  {}",
-                    &field("id")[..8],
-                    field("status"),
-                    field("root"),
-                    markdown::clean(&field("title"))
-                );
+        "ls" => list()?,
+        "native" => native(rest, here)?,
+        "attach" => attach(rest, here)?,
+        "hook" => official::hook_command()?,
+        "sealed" => official::launch(Some(official::Boundary::Sealed), rest.to_vec())?,
+        "boundary" => match rest.first() {
+            None => println!(
+                "{}\n\n{}",
+                official::chosen().map_or("not chosen yet", official::Boundary::name),
+                official::DIFFERENCE
+            ),
+            Some(name) => {
+                let boundary =
+                    official::Boundary::parse(name).ok_or("Boundary is standard or sealed")?;
+                official::choose(boundary)?;
+                println!("{}", boundary.name());
             }
-        }
-        "new" => {
-            let found = options(rest)?;
-            let directory = found.words.first().map_or(here, PathBuf::from);
-            interactive(&directory, None, &found)?;
-        }
-        "attach" => {
-            let id = find(
-                &mut Client::connect()?,
-                rest.first().ok_or("A session ID is required")?,
-            )?;
-            interactive(&here, Some(id), &options(&[])?)?;
-        }
+        },
         "cancel" | "rm" => {
             let mut client = Client::connect()?;
-            let id = find(&mut client, rest.first().ok_or("A session ID is required")?)?;
+            let wanted = rest.first().ok_or("A session ID is required")?;
+            let id = match find(&mut client, wanted) {
+                Ok(id) => id,
+                // `claude rm` removes one of Claude's background sessions.
+                Err(_) if verb == "rm" => {
+                    official::launch(None, args.clone())?;
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
             let op = if verb == "rm" { "remove" } else { "cancel" };
             client.request(&json!({"op": op, "id": id}))?;
         }
@@ -447,22 +554,14 @@ fn dispatch() -> Result<bool> {
             }
             Err(_) => println!("not running"),
         },
+        // `forge DIR` starts there; everything else is for claude.
         other => {
-            let found = options(&args)?;
-            let directory = if other.is_empty() || other.starts_with("--") {
-                here
-            } else {
-                PathBuf::from(other)
-            };
-            if !directory.is_dir() {
-                return Err(format!("Unknown command {other}\n\n{USAGE}").into());
+            let mut args = args.clone();
+            if args.len() == 1 && Path::new(other).is_dir() {
+                std::env::set_current_dir(other)?;
+                args.clear();
             }
-            let existing = if found.request.is_empty() {
-                newest(&directory)?
-            } else {
-                None
-            };
-            interactive(&directory, existing, &found)?;
+            official::launch(None, args)?;
         }
     }
     Ok(true)

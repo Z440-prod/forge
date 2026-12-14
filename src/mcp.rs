@@ -88,7 +88,13 @@ fn call(scope: &Scope, session: &str, name: &str, args: &Value) -> Result<Value>
     })
 }
 
-fn respond(scope: &Scope, session: &str, with_code: bool, message: &Value) -> Option<Value> {
+fn respond(
+    scope: &Scope,
+    session: &str,
+    with_code: bool,
+    relay: bool,
+    message: &Value,
+) -> Option<Value> {
     let id = message.get("id")?.clone();
     let params = &message["params"];
     let result = match message["method"].as_str().unwrap_or("") {
@@ -97,7 +103,16 @@ fn respond(scope: &Scope, session: &str, with_code: bool, message: &Value) -> Op
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "forge", "version": env!("CARGO_PKG_VERSION")}
         }),
-        "tools/list" => json!({"tools": tools(!scope.writable, with_code)}),
+        "tools/list" => {
+            let mut list = tools(!scope.writable, with_code);
+            // Interactive Claude Code asks its own permission questions.
+            if let Some(list) = list.as_array_mut()
+                && !relay
+            {
+                list.retain(|t| t["name"] != "approve");
+            }
+            json!({"tools": list})
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let (text, failed) = match call(scope, session, name, &params["arguments"]) {
@@ -119,7 +134,13 @@ fn respond(scope: &Scope, session: &str, with_code: bool, message: &Value) -> Op
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-pub fn serve(root: PathBuf, session: String, writable: bool, with_code: bool) -> Result<()> {
+pub fn serve(
+    root: PathBuf,
+    session: String,
+    writable: bool,
+    with_code: bool,
+    relay: bool,
+) -> Result<()> {
     std::env::set_current_dir(&root)?;
     let scope = Scope { root, writable };
     let mut out = std::io::stdout().lock();
@@ -127,7 +148,7 @@ pub fn serve(root: PathBuf, session: String, writable: bool, with_code: bool) ->
         let Ok(message) = serde_json::from_str::<Value>(&line?) else {
             continue;
         };
-        if let Some(reply) = respond(&scope, &session, with_code, &message) {
+        if let Some(reply) = respond(&scope, &session, with_code, relay, &message) {
             writeln!(out, "{reply}")?;
             out.flush()?;
         }

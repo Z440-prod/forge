@@ -66,7 +66,11 @@ impl Bench {
     }
 
     fn session(&self) -> String {
-        self.listing().split_whitespace().next().unwrap().to_owned()
+        self.listing()
+            .split_whitespace()
+            .find(|w| w.len() == 8 && w.chars().all(|c| c.is_ascii_hexdigit()))
+            .unwrap()
+            .to_owned()
     }
 }
 
@@ -212,4 +216,73 @@ fn a_headless_run_refuses_permission_questions_instead_of_waiting() {
             errors(&output)
         );
     });
+}
+
+impl Bench {
+    /// Runs `forge hook` as Claude would, with the given event on standard input.
+    fn hook(&self, event: &str) -> String {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .arg("hook")
+            .env("FORGE_HOME", self.base.join("home"))
+            .env("AUTOROUTER_HOME", self.base.join("autorouter"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(event.as_bytes())
+            .unwrap();
+        String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+    }
+}
+
+#[test]
+fn a_conversation_open_in_the_client_is_not_run_by_the_daemon_too() {
+    let bench = Bench::new("owner");
+    assert!(bench.forge(&["run", "say done"]).status.success());
+    let id = std::fs::read_dir(bench.base.join("home/sessions"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_suffix(".json")
+                .map(str::to_owned)
+        })
+        .unwrap();
+    // This test process stands for the Claude that ran the hook.
+    let reply = bench.hook(&format!(
+        r#"{{"hook_event_name":"SessionStart","session_id":"{id}","cwd":"/"}}"#
+    ));
+    assert!(reply.contains("standard boundary"), "{reply}");
+    let refused = bench.forge(&["run", "--session", &id, "again"]);
+    assert!(!refused.status.success(), "{}", errors(&refused));
+    assert!(
+        bench.listing().contains("interrupted"),
+        "{}",
+        bench.listing()
+    );
+}
+
+#[test]
+fn nothing_is_chosen_for_the_user_and_a_choice_is_remembered() {
+    let bench = Bench::new("boundary");
+    let unasked = bench.forge(&[]);
+    assert!(
+        !unasked.status.success() && errors(&unasked).contains("forge boundary"),
+        "{}",
+        errors(&unasked)
+    );
+    assert!(bench.log().is_empty());
+    assert!(bench.forge(&["boundary", "sealed"]).status.success());
+    assert!(bench.forge(&["--model", "haiku"]).status.success());
+    let log = bench.log();
+    assert!(
+        log.contains("--model haiku") && log.contains("--restricted"),
+        "{log}"
+    );
+    assert!(!log.contains("must-not-reach"), "{log}");
 }

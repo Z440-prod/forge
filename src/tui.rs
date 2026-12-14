@@ -17,13 +17,16 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use unicode_width::UnicodeWidthChar;
 
+/// How long a permission question is shown before "y" can answer it.
+const ARMING: Duration = Duration::from_millis(600);
+
 const HELP: &str = "\
 Enter send · Alt+Enter new line · PgUp/PgDn scroll · Ctrl+O expand tools · Ctrl+S sessions
 Ctrl+C cancel the running turn, or detach (the session keeps running)
 /model NAME|auto · /effort LEVEL · /mode read|edit|ask · /code on|off
 /profile quick|standard|deep|auto · /use NAME · /drop NAME · /agents off|auto|on · /caps
 /new · /sessions · /usage · /context · /compact · /diff · /resume · /cancel · /claude · /quit
-/claude opens this conversation in the official Claude Code and returns here afterwards.";
+/claude opens this conversation in the official Claude Code (your chosen boundary) and returns here.";
 
 enum Input {
     Terminal(Event),
@@ -194,6 +197,10 @@ struct App {
     cursor: usize,
     history: Vec<String>,
     recalled: usize,
+    /// What was typed before history was browsed.
+    draft: String,
+    /// When the question now showing appeared.
+    asked: Option<std::time::Instant>,
     expanded: bool,
     scroll: usize,
     permissions: Vec<(u64, String, Value)>,
@@ -318,6 +325,9 @@ impl App {
             }
             "permission" => {
                 let number = event["request"].as_u64().unwrap_or(0);
+                if self.permissions.is_empty() {
+                    self.asked = Some(std::time::Instant::now());
+                }
                 self.permissions
                     .push((number, text("tool"), event["input"].clone()));
             }
@@ -423,7 +433,17 @@ impl App {
 
     fn key(&mut self, client: &mut Client, key: KeyEvent) -> Result<Option<Action>> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') && !self.permissions.is_empty() {
+            self.permissions.clear();
+            self.set(client, json!({"op": "cancel"}))?;
+            return Ok(None);
+        }
         if let Some((number, ..)) = self.permissions.first() {
+            // A "y" still being typed when the question appears must not answer it.
+            if key.code == KeyCode::Char('y') && self.asked.is_some_and(|at| at.elapsed() < ARMING)
+            {
+                return Ok(None);
+            }
             let allow = match key.code {
                 KeyCode::Char('y') => true,
                 KeyCode::Char('n') | KeyCode::Esc => false,
@@ -435,11 +455,13 @@ impl App {
             };
             let request = json!({"op": "permit", "request": number, "allow": allow});
             self.permissions.remove(0);
+            self.asked = Some(std::time::Instant::now());
             self.set(client, request)?;
             return Ok(None);
         }
         if let Some((sessions, at)) = &mut self.picker {
             match key.code {
+                KeyCode::Char('c') if control => self.picker = None,
                 KeyCode::Up => *at = at.saturating_sub(1),
                 KeyCode::Down => *at = (*at + 1).min(sessions.len().saturating_sub(1)),
                 KeyCode::Enter => {
@@ -518,13 +540,19 @@ impl App {
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.len(),
             KeyCode::Up | KeyCode::Down => {
+                if self.recalled == 0 {
+                    if key.code == KeyCode::Down {
+                        return Ok(None);
+                    }
+                    self.draft = self.input.clone();
+                }
                 self.recalled = if key.code == KeyCode::Up {
                     (self.recalled + 1).min(self.history.len())
                 } else {
                     self.recalled.saturating_sub(1)
                 };
                 self.input = match self.recalled {
-                    0 => String::new(),
+                    0 => self.draft.clone(),
                     n => self.history[self.history.len() - n].clone(),
                 };
                 self.cursor = self.input.len();
@@ -794,7 +822,7 @@ fn official(app: &App) -> Result<()> {
     } else {
         "--session-id"
     };
-    claude::command()
+    std::process::Command::new(std::env::current_exe()?)
         .args([flag, &id])
         .current_dir(root)
         .status()?;
@@ -906,4 +934,75 @@ pub fn run(id: String, root: &str) -> Result<String> {
     let result = event_loop(&mut terminal, id, root, &inputs, queued, &paused, &idle);
     leave();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    fn client() -> (Client, BufReader<UnixStream>) {
+        let (near, far) = UnixStream::pair().unwrap();
+        let reader = BufReader::new(near.try_clone().unwrap());
+        (
+            Client {
+                writer: near,
+                reader,
+            },
+            BufReader::new(far),
+        )
+    }
+
+    fn press(app: &mut App, client: &mut Client, code: KeyCode, control: bool) {
+        let modifiers = if control {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::NONE
+        };
+        app.key(client, KeyEvent::new(code, modifiers)).unwrap();
+    }
+
+    fn sent(daemon: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        daemon.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn asking() -> App {
+        let mut app = App::default();
+        app.event(&json!({"ev": "permission", "request": 7, "tool": "x", "input": {}}));
+        app
+    }
+
+    #[test]
+    fn a_permission_question_is_not_answered_by_typing_and_can_be_cancelled() {
+        let (mut client, mut daemon) = client();
+        let mut app = asking();
+        press(&mut app, &mut client, KeyCode::Char('y'), false);
+        assert_eq!(app.permissions.len(), 1, "typed ahead");
+        std::thread::sleep(ARMING);
+        press(&mut app, &mut client, KeyCode::Char('y'), false);
+        assert_eq!(sent(&mut daemon)["allow"], true);
+        let mut app = asking();
+        press(&mut app, &mut client, KeyCode::Char('c'), true);
+        assert_eq!(sent(&mut daemon)["op"], "cancel");
+        assert!(app.permissions.is_empty());
+    }
+
+    #[test]
+    fn browsing_history_keeps_the_draft() {
+        let (mut client, _daemon) = client();
+        let mut app = App {
+            history: vec!["earlier".into()],
+            ..App::default()
+        };
+        app.insert("unsent");
+        press(&mut app, &mut client, KeyCode::Down, false);
+        assert_eq!(app.input, "unsent");
+        press(&mut app, &mut client, KeyCode::Up, false);
+        assert_eq!(app.input, "earlier");
+        press(&mut app, &mut client, KeyCode::Down, false);
+        assert_eq!(app.input, "unsent");
+    }
 }

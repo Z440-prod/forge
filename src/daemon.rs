@@ -504,6 +504,18 @@ fn pump(shared: &Shared, hub: &mut Hub, id: &str) {
     let Some(prompt) = session.meta.queue.pop_front() else {
         return;
     };
+    // Two workers writing one conversation would interleave it.
+    if let Some(pid) = crate::official::owner(id) {
+        session.meta.queue.push_front(prompt);
+        session.meta.status = "interrupted".into();
+        hub.note(id, format!("This conversation is open in the interactive client (process {pid}). Close it there, then /resume."));
+        hub.record(id, &json!({"ev": "ended", "status": "interrupted"}));
+        hub.state(id);
+        return;
+    }
+    let Some(session) = hub.sessions.get_mut(id) else {
+        return;
+    };
     session.changed_at_start = learn::changes(&session.meta.root);
     session.passed = false;
     let meta = &mut session.meta;
@@ -709,6 +721,20 @@ fn handle(shared: &Shared, client: u64, out: &SyncSender<String>, request: &Valu
                 mcp: BTreeMap::new(),
             };
             settings(&mut meta, request)?;
+            // Continue a conversation that began in the interactive client.
+            if let Some(adopted) = request["adopt"].as_str() {
+                let plain = adopted.len() == 36
+                    && adopted.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+                if !plain {
+                    return Err("A full session ID is required".into());
+                }
+                if hub.sessions.contains_key(adopted) {
+                    send(out, json!({"ev": "created", "id": adopted}));
+                    return Ok(());
+                }
+                meta.id = adopted.into();
+                meta.started = true;
+            }
             let id = meta.id.clone();
             hub.sessions.insert(id.clone(), Session::new(meta));
             hub.save(&id);

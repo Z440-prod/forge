@@ -20,8 +20,32 @@ impl Client {
         Ok(Self { writer, reader })
     }
 
+    /// A daemon left running by another build is replaced once none of its turns are running.
+    fn retire_stale() -> Result<Option<Self>> {
+        let Ok(mut client) = Self::existing() else {
+            return Ok(None);
+        };
+        if client.request(&json!({"op": "ping"}))?["build"] == crate::BUILD {
+            return Ok(Some(client));
+        }
+        let busy = client
+            .sessions()?
+            .iter()
+            .any(|s| matches!(s["status"].as_str(), Some("running" | "waiting")));
+        if busy {
+            eprintln!("forge: the daemon is an older build with a turn running; it stays for now");
+            return Ok(Some(client));
+        }
+        client.request(&json!({"op": "shutdown"}))?;
+        let asked = Instant::now();
+        while Self::existing().is_ok() && asked.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(None)
+    }
+
     pub fn connect() -> Result<Self> {
-        if let Ok(client) = Self::existing() {
+        if let Some(client) = Self::retire_stale()? {
             return Ok(client);
         }
         let log = std::fs::File::options()
