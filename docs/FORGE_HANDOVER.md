@@ -1,6 +1,6 @@
 # Forge handover, 2026-12-14
 
-Forge 0.1.0 is installed as `~/.local/bin/forge`. Velocity stays frozen at 8f7f966; Forge pins it
+Forge 0.2.0 (V2) is installed as `~/.local/bin/forge`. Velocity stays frozen at 8f7f966; Forge pins it
 by git revision (`Cargo.toml`) and never edits it. Nothing is pushed; there is no remote.
 
 ## Shape
@@ -15,7 +15,9 @@ by git revision (`Cargo.toml`) and never edits it. Nothing is pushed; there is n
 | `src/claude.rs` | how the official binary is launched and its events read |
 | `src/mcp.rs`, `src/code.rs`, `src/sandbox.rs` | tools: `code`, `run`, `remember`, `approve` |
 | `src/tui.rs`, `src/markdown.rs` | terminal client |
-| `src/route.rs` | model and effort choice without a model call |
+| `src/route.rs`, `src/profile.rs` | model, effort, profile and capabilities, without a model call |
+| `src/caps.rs` | MCP servers, skills, subagents: discovery, approval, sandboxing |
+| `src/learn.rs` | verified records in the shared notes |
 
 Reused from Velocity: Bubblewrap command line and toolchain discovery, judged note recall under
 existing folder grants, note recording, demand assessment, credential filtering, private state
@@ -51,81 +53,112 @@ TCP connect all failed. Ctrl+C removed the whole sandboxed process tree.
 - Masking skips `.git`, `target`, `node_modules`.
 - Forge needs a git repository.
 
+## V2 capabilities
+
+`forge capabilities [refresh | allow NAME [--trusted] | deny NAME]`. Discovery uses `claude mcp list`
+and `claude plugin list --json`; Claude's config files are never read. Nothing is used until approved.
+
+| Capability | When it is attached | Permission |
+|---|---|---|
+| Context7 (remote) | prompt mentions docs, library, upgrade, SDK, or a `deep` task | runs without asking |
+| Playwright (local) | prompt mentions browser, website, screenshot, localhost | asks each call |
+| Personal skills | prompt names one, or says "skill" | listed by name and description |
+| `explorer`, `reviewer` subagents | `deep`, or a prompt asking for delegation; `/agents off\|auto\|on` | read-only |
+| Code Mode | `standard` and `deep` | as V1 |
+| fusion MCP, plugin skills (superpowers etc.) | off until you allow them | |
+
+- **Profiles** (`quick`, `standard`, `deep`) come from the prompt and only go up within a
+  conversation. `/profile` fixes one, and then also fixes the model: Haiku low, Sonnet medium, Opus high.
+- Attaching something restarts the worker at the next turn and resumes the conversation. This is not
+  dynamic tool loading. MCP schemas are deferred with Claude's own `ToolSearch`; Forge's own server
+  is `alwaysLoad` (without it every command cost an extra request).
+- Measured with Haiku: Context7 and Playwright add about 9.5k input tokens loaded up front, 3.5k
+  deferred, nothing when not attached.
+- Local MCP servers run in Bubblewrap with network, their runtime, a private cache and nothing else:
+  no home directory, no project. `browser_run_code_unsafe` and `browser_file_upload` are denied.
+  Claude.ai connectors and servers needing headers or a query key cannot be attached.
+- Project `.claude` skills and `.mcp.json` servers are never loaded. Copied skills lose their
+  frontmatter grants; their supporting files are outside the project and cannot be read.
+- The `remote` server receives whatever Claude puts in a query.
+- Limits: 2 concurrent subagents, no nesting, 12 turns each; MCP call 120 s, output 12,000 tokens.
+  The timeout and output cap are passed to Claude Code and were not exercised.
+
+**Verified records.** `remember` with a `check` is marked verified only if the command passes and
+fails when each listed file is emptied, and the note's statement is that fact; the model's sentence is
+labelled unproven. A test or build that fails and later passes, with files changed in between, is
+recorded automatically. `test; echo` or `test | tail` do not count, because their exit status is not
+the test's. No model call either way. A check that empties files can pass this test trivially if it
+merely reads them; it shows dependence, not that the sentence is true.
+
 ## Measured
 
-Local overhead (release build, `bench/local.py`, no prompts sent):
+Local overhead (`bench/local.py`, release build): attach 1.3 ms, IPC p95 0.02 ms, idle daemon 5.2 MB at 0.0 % CPU,
+TUI first paint 4 ms (Claude Code 135 ms). The whole tree with one worker peaked near 180 MB in the task
+runs below (V1 the same); with more processes it has reached 350 MB.
 
-| | Forge | Target | Claude Code |
-|---|---|---|---|
-| `--version` | 1.5 ms | <50 ms | 10.9 ms |
-| attach to warm daemon | 1.5 ms | <25 ms | |
-| IPC p95 | 0.02 ms | <2 ms | |
-| idle daemon memory / CPU | 5.0 MB / 0.0 % | <40 MB / <0.1 % | |
-| 10 idle sessions | +0.2 MB | <10 MB each | |
-| TUI first paint | 5 ms | | 153 ms |
+One-word reply, Sonnet 5.5 medium, 3 runs, medians: V1 975 ms first and 544 ms follow-up, V2 912 ms
+and 504 ms. Input 8,176 and 7,948 tokens.
 
-The whole process tree matters: daemon plus one idle Claude worker was **about 350 MB in 5
-processes**. Workers are released after 15 idle minutes. Claude's TUI was 130 MB before any prompt,
-which is not a like-for-like comparison.
+Controlled comparison, `bench/compare.py`, rows in `bench/v2-compare.jsonl`: four tasks (one bug
+fix, a 30-file conditional edit, a multi-file feature, a cross-layer fault), two repetitions, fixed
+Sonnet 5.5 medium except G. Sums over 8 runs:
 
-Latency with a one-word reply, Sonnet 5.5 medium, 3 runs each, medians:
+| arm | correct | median wall | requests | new input | cached input | output | peak memory |
+|---|---|---|---|---|---|---|---|
+| A official, your configuration | 8/8 | 10.9 s | 34 | 168,205 | 774,305 | 7,634 | 414 MB |
+| B official, lean, same instructions | 8/8 | 8.5 s | 31 | 56,192 | 258,944 | 6,496 | 171 MB |
+| C Forge V1 | 8/8 | 7.7 s | 27 | 34,679 | 240,737 | 6,538 | 181 MB |
+| D Forge V2 | 8/8 | 7.1 s | 26 | 37,581 | 226,086 | 5,589 | 181 MB |
+| E Forge V2, no code mode | 8/8 | 7.4 s | 28 | 32,226 | 243,352 | 6,166 | 179 MB |
+| G Forge V2, automatic model | 8/8 | 7.2 s | 26 | 32,848 | 231,061 | 5,960 | 180 MB |
 
-| | `claude -p` as configured | `forge run` |
-|---|---|---|
-| first turn | 2782 ms | 940 ms |
-| follow-up | 2526 ms (`--resume`) | 527 ms (warm worker) |
+- **Most of V1's published advantage over "Claude Code" was configuration.** A to B (same official
+  client, lean) removes about two thirds of the tokens. Forge's own margin over B is about 15 %
+  less wall time, 4-5 fewer requests in 8 runs and, in total input, about 16 % fewer tokens.
+- V2 did not cost anything against V1. Differences among C, D, E and G are within noise at this size.
+- "New input" includes cache writes, which depend on run order.
+- Model routing kept all these tasks on Sonnet, so G says nothing about routing quality.
+- B uses unsandboxed Bash; A includes your plugins and MCP servers. Reduced extensions, instructions
+  and Forge itself are separated only as far as B does it; memory retrieval was not measured (the
+  fixtures have no notes).
+- Subscription usage is exposed only as window percentages, too coarse to attribute. Jcode was not run.
 
-Task pilot: `bench/live.py`, raw rows in `bench/pilot-2026-12-14.jsonl`. Four synthetic tasks, two
-repetitions, Sonnet 5.5 medium, run before the last hardening commits. Sums over 8 runs per arm:
+**Code Mode.** V1's extra requests went away with V2's neutral wording (V1 told Claude to prefer
+programs); it is now level with plain tools, not better. It stays available in `standard` and `deep`.
 
-| arm | correct | median wall | requests | new + cache-write input | cached input | output |
-|---|---|---|---|---|---|---|
-| official, as configured | 8/8 | 7.8 s | 31 | 167,965 | 772,360 | 5,471 |
-| official, no user settings | 8/8 | 5.6 s | 26 | 81,070 | 398,624 | 4,177 |
-| Forge, no code mode | 8/8 | 4.2 s | 24 | 31,983 | 190,129 | 3,928 |
-| Forge, code mode | 8/8 | 4.9 s | 27 | 29,158 | 233,191 | 4,614 |
-
-What it does and does not show: on small tasks Forge was faster and sent far less input, mostly
-because restricted mode leaves out your plugins, skills and MCP servers. It says nothing about large
-repositories or model quality. The first-token values in the raw rows are not comparable between
-arms. Jcode was not run: it is not installed or configured, and it signs in by its own means.
-
-**Code Mode showed no benefit** here: more cached input, more requests and slower than the same Forge
-without it, including a 30-file conditional edit, because one sandboxed shell command already does
-such a step. It is on by default as requested; `--no-code` or `/code off` turns it off. Re-measure on
-real work and turn the default off if it stays that way.
+**Compaction**, live: after a real `/compact`, the project word, a file rule, the objective, a file
+budget, a decision, the check and its outcome, and the sandbox's network limit were all recalled.
+One conversation; automatic compaction at the context limit was not reached.
 
 ## Limits you will notice
 
-- No user skills, plugins, subagents or MCP servers (Playwright, Context7) in Forge sessions.
-  `/claude` or `forge claude` gives the full official client. Claude Code's own experimental Code
-  Mode is interactive only.
-- Permission prompts are yes or no, without "always". With nobody attached the answer is no.
-- Turns made inside `/claude` are in the conversation but not in Forge's transcript.
-- Routing only moves a conversation up, to keep its prompt cache. `/model` overrides it.
-- A turn is capped at 30 minutes (`FORGE_TURN_MINUTES`). A plan limit holds the queue until
-  `/resume`; nothing retries by itself.
-- After a daemon restart, running turns are marked interrupted and queued prompts wait.
-- Notes Claude saves are stored unverified. Forge verifies nothing automatically; use
-  `autorouter knowledge record ... -- CHECK` for that. Saving needs a granted folder:
-  `autorouter workspace --target claude-code --vault DIR`.
-- Not exercised live: compaction (notes are re-sent after it), a real plan limit, a 15-minute worker
-  release.
+- Permission prompts are yes or no, without "always". With nobody attached, and in `forge run`, the
+  answer is no, so Playwright needs the TUI unless you `--trusted` it.
+- Attachment is decided by words in the prompt. It will miss some needs: use `/use NAME`.
+- Instructions are identical in every profile (Claude records them once per conversation), so `quick`
+  drops tools, not instructions.
+- `/claude` or `forge claude` gives the full official client. Its turns are not in Forge's transcript.
+- Routing only moves a conversation up. `/model` overrides it.
+- A turn is capped at 30 minutes. A plan limit holds the queue until `/resume`.
+- Saving notes needs a granted folder: `autorouter workspace --target claude-code --vault DIR`.
+- Not exercised live: a real plan limit, a 15-minute worker release, MCP timeouts.
+- The separately billed API backend does not exist in Forge.
 
 ## Operate
 
     scripts/install.sh              build the committed revision and switch to it
-    scripts/rollback.sh             previous release; --uninstall removes the command
+    scripts/rollback.sh [BUILD]     previous or named release; --uninstall removes the command
     forge doctor                    sign-in type and sandbox check
     forge shutdown                  needed after install, when no turn is running
-    cargo test                      6 unit and 4 daemon tests, no plan allowance
+    cargo test                      10 unit and 5 daemon tests, no plan allowance
     tests/tui_pty.py BIN REPO       11 live TUI checks, uses allowance
 
 State: `~/.local/state/forge`. Releases: `~/.local/share/forge/releases`.
 
-## Next, in order of expected value
+## Releases and next
 
-1. Let chosen user MCP servers into Forge sessions.
-2. Benchmark on real repositories, long conversations included; decide Code Mode's default from it.
-3. Show Claude Code's subagent and compaction activity in the TUI.
-4. "Allow for this session" answers.
+V1 is build `e4e0cee`: `scripts/rollback.sh e4e0cee`.
+
+1. "Allow for this session" answers, mostly for Playwright.
+2. Benchmark on real repositories with saved notes and long conversations.
+3. Show context use against the model's window, not just the token count.
