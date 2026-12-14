@@ -21,7 +21,8 @@ const HELP: &str = "\
 Enter send · Alt+Enter new line · PgUp/PgDn scroll · Ctrl+O expand tools · Ctrl+S sessions
 Ctrl+C cancel the running turn, or detach (the session keeps running)
 /model NAME|auto · /effort LEVEL · /mode read|edit|ask · /code on|off
-/new · /sessions · /usage · /context · /diff · /resume · /cancel · /claude · /quit
+/profile quick|standard|deep|auto · /use NAME · /drop NAME · /agents off|auto|on · /caps
+/new · /sessions · /usage · /context · /compact · /diff · /resume · /cancel · /claude · /quit
 /claude opens this conversation in the official Claude Code and returns here afterwards.";
 
 enum Input {
@@ -287,6 +288,10 @@ impl App {
                 ));
             }
             "init" => {}
+            "subtool" => {
+                let name = text("name");
+                self.note(format!("  ↳ {}", summary(&name, &event["input"])));
+            }
             "ended" => {
                 self.streaming = None;
                 self.thinking = false;
@@ -344,6 +349,33 @@ impl App {
             "/code" if !argument.is_empty() => {
                 self.set(client, json!({"op": "set", "code_mode": argument == "on"}))?
             }
+            "/profile" if !argument.is_empty() => {
+                self.set(client, json!({"op": "set", "profile": argument}))?
+            }
+            "/use" if !argument.is_empty() => {
+                self.set(client, json!({"op": "set", "use": argument}))?
+            }
+            "/drop" if !argument.is_empty() => {
+                self.set(client, json!({"op": "set", "drop": argument}))?
+            }
+            "/agents" if !argument.is_empty() => {
+                self.set(client, json!({"op": "set", "agents": argument}))?
+            }
+            "/caps" => {
+                let registry = crate::caps::Registry::load();
+                let approved: Vec<&str> = registry
+                    .mcp
+                    .iter()
+                    .filter(|(_, s)| s.approved)
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                let skills = registry.skills.values().filter(|s| s.approved).count();
+                self.note(format!(
+                    "Active: {}\nApproved: {}, skills ({skills}), agents\nMCP at last start: {}\nCode mode: {}",
+                    self.session["active"], approved.join(", "), self.session["mcp"], self.session["code_mode"]
+                ));
+            }
+            "/compact" => self.set(client, json!({"op": "prompt", "text": line}))?,
             "/cancel" => self.set(client, json!({"op": "cancel"}))?,
             "/resume" => self.set(client, json!({"op": "resume"}))?,
             "/new" => return Ok(Some(Action::New)),
@@ -557,7 +589,7 @@ impl App {
             Span::styled("forge ", Style::default().add_modifier(Modifier::BOLD)),
             Span::styled(
                 format!(
-                    "{} · {} {}{} · mode {} · ",
+                    "{} · {} {}{} · {} · mode {} · ",
                     claude::BACKEND,
                     field("model"),
                     field("effort"),
@@ -566,6 +598,7 @@ impl App {
                     } else {
                         " (auto)"
                     },
+                    field("profile"),
                     field("mode")
                 ),
                 dim(),
@@ -581,6 +614,21 @@ impl App {
         ];
         if queued > 0 {
             title.push(Span::styled(format!(" · {queued} queued"), dim()));
+        }
+        let context = self.session["context"].as_u64().unwrap_or(0);
+        if context > 0 {
+            title.push(Span::styled(
+                format!(" · ctx {}k", context.div_ceil(1000)),
+                dim(),
+            ));
+        }
+        for name in self.session["active"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            title.push(Span::styled(format!(" +{name}"), color(Color::Cyan)));
         }
         title.push(Span::styled(format!("  {}", self.limit), dim()));
         frame.render_widget(Paragraph::new(Line::from(title)), header);

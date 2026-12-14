@@ -1,5 +1,6 @@
 //! The daemon against a stand-in `claude`: no network and no plan allowance.
 
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -166,4 +167,49 @@ fn a_running_turn_can_be_cancelled_from_another_terminal() {
         assert!(started.elapsed().as_secs() < 20);
     });
     assert!(bench.listing().contains("idle"), "{}", bench.listing());
+}
+
+#[test]
+fn a_headless_run_refuses_permission_questions_instead_of_waiting() {
+    let bench = Bench::new("permit");
+    std::thread::scope(|threads| {
+        let running = threads.spawn(|| bench.forge(&["run", "SLOW"]));
+        let started = std::time::Instant::now();
+        while !bench.listing().contains("running") {
+            assert!(started.elapsed().as_secs() < 10, "{}", bench.listing());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // What the worker's permission tool sends.
+        let id = std::fs::read_dir(bench.base.join("home/sessions"))
+            .unwrap()
+            .flatten()
+            .find_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_suffix(".json")
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        let mut socket =
+            std::os::unix::net::UnixStream::connect(bench.base.join("home/run/forge.sock"))
+                .unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        writeln!(
+            socket,
+            r#"{{"op":"permission","id":"{id}","tool":"mcp__x__y","input":{{}}}}"#
+        )
+        .unwrap();
+        let mut reply = String::new();
+        BufReader::new(socket).read_line(&mut reply).unwrap();
+        assert!(reply.contains("false"), "{reply}");
+        bench.forge(&["cancel", &id]);
+        let output = running.join().unwrap();
+        assert!(
+            errors(&output).contains("refused mcp__x__y"),
+            "{}",
+            errors(&output)
+        );
+    });
 }

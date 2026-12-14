@@ -141,7 +141,29 @@ fn collect(
 /// Runs a shell command line inside the sandbox.
 pub fn shell(root: &Path, line: &str, seconds: u64, writable: bool) -> Result<Ran> {
     let command = ["sh".into(), "-c".into(), line.to_owned()];
-    let args = argv(root, &command, seconds, writable)?;
+    spawn(argv(root, &command, seconds, writable)?, seconds)
+}
+
+/// A read-only run in which one project file is empty, to learn whether a command depends on it.
+pub fn shell_without(root: &Path, line: &str, seconds: u64, file: &str) -> Result<Ran> {
+    let command = ["sh".into(), "-c".into(), line.to_owned()];
+    let mut args = argv(root, &command, seconds, false)?;
+    let end = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("The sandbox command has no program")?;
+    args.splice(
+        end..end,
+        [
+            "--ro-bind".into(),
+            "/dev/null".into(),
+            format!("/repo/{file}"),
+        ],
+    );
+    spawn(args, seconds)
+}
+
+fn spawn(args: Vec<String>, seconds: u64) -> Result<Ran> {
     let mut child = Command::new(&args[0])
         .args(&args[1..])
         .stdin(Stdio::null())

@@ -170,16 +170,23 @@ pub fn tool(scope: &Scope, name: &str, args: &Value) -> Result<Value> {
     })
 }
 
-fn receipt(ledger: &Mutex<Ledger>, name: &str, args: &Value, ok: bool, started: Instant) {
+fn receipt(
+    ledger: &Mutex<Ledger>,
+    name: &str,
+    args: &Value,
+    result: &Result<Value>,
+    started: Instant,
+) {
     let target = ["path", "command", "pattern", "prefix"]
         .iter()
         .find_map(|k| args[*k].as_str().filter(|v| !v.is_empty()))
         .unwrap_or("");
     if let Ok(mut ledger) = ledger.lock() {
-        ledger
-            .receipts
-            .push(json!({"tool": name, "target": clip(target, 160), "ok": ok,
-                                    "ms": started.elapsed().as_millis() as u64}));
+        let exit = result.as_ref().ok().and_then(|v| v["code"].as_i64());
+        ledger.receipts.push(
+            json!({"tool": name, "target": clip(target, 400), "ok": result.is_ok(),
+            "exit": exit, "ms": started.elapsed().as_millis() as u64}),
+        );
     }
 }
 
@@ -193,7 +200,7 @@ fn counted(scope: &Scope, ledger: &Mutex<Ledger>, name: &str, args: &Value) -> R
     }
     let started = Instant::now();
     let result = tool(scope, name, args);
-    receipt(ledger, name, args, result.is_ok(), started);
+    receipt(ledger, name, args, &result, started);
     result
 }
 

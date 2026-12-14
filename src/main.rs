@@ -1,9 +1,12 @@
+mod caps;
 mod claude;
 mod client;
 mod code;
 mod daemon;
+mod learn;
 mod markdown;
 mod mcp;
+mod profile;
 mod route;
 mod sandbox;
 mod tui;
@@ -31,9 +34,12 @@ const USAGE: &str = "forge: a persistent, sandboxed environment around the offic
   forge cancel ID | rm ID         stop a turn, or forget a session
   forge status | shutdown         the daemon
   forge doctor                    check the installation and the sandbox
+  forge capabilities [refresh | allow NAME [--trusted] | deny NAME]
+                                  MCP servers and skills sessions may be given
   forge claude [ARGS]             the official claude, unchanged
 
 Options for new and run: --model NAME|auto, --effort LEVEL, --mode read|edit|ask,
+--profile quick|standard|deep|auto, --with NAME,.., --agents off|auto|on,
 --no-code, --allow-billed (models that can use paid usage credits), --json, --session ID";
 
 /// What Forge adds to a conversation in this project, by size.
@@ -81,11 +87,15 @@ fn options(args: &[String]) -> Result<Options> {
                 .ok_or_else(|| format!("{arg} needs a value"))
         };
         match arg.as_str() {
-            "--model" | "--effort" | "--mode" => {
+            "--model" | "--effort" | "--mode" | "--profile" | "--agents" => {
                 let v = value()?;
                 found.request.insert(arg[2..].into(), v.into());
             }
             "--session" => found.session = Some(value()?),
+            "--with" => {
+                let v = value()?;
+                found.request.insert("use".into(), v.into());
+            }
             "--no-code" => {
                 found.request.insert("code_mode".into(), false.into());
             }
@@ -208,6 +218,14 @@ fn headless(options: &Options) -> Result<bool> {
                 }
                 tools.push(name);
             }
+            // Nobody here can be asked, so the answer is no.
+            "permission" => {
+                let tool = event["tool"].as_str().unwrap_or("a tool");
+                eprintln!("forge: refused {tool}; forge run cannot ask for approval");
+                client.send(
+                    &json!({"op": "permit", "id": id, "request": event["request"], "allow": false}),
+                )?;
+            }
             "note" if seen_prompt => {
                 let text = event["text"].as_str().unwrap_or("");
                 eprintln!("forge: {}", markdown::clean(text));
@@ -264,6 +282,50 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
+fn capabilities(args: &[String]) -> Result<()> {
+    let mut registry = caps::Registry::load();
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("refresh") => registry.refresh()?,
+        Some(verb @ ("allow" | "deny")) => {
+            let name = args.get(1).ok_or("A name is required")?;
+            let trusted = args.iter().any(|a| a == "--trusted").then_some(true);
+            registry.set(name, verb == "allow", trusted)?;
+        }
+        Some(other) => return Err(format!("Unknown capabilities command {other}").into()),
+    }
+    registry.save()?;
+    let state = |approved: bool| if approved { "approved" } else { "off     " };
+    println!("MCP servers (attached only when a task needs them)");
+    for (name, server) in &registry.mcp {
+        let kind = if !server.url.is_empty() {
+            "remote"
+        } else if server.sandbox {
+            "local, sandboxed"
+        } else {
+            "local, unsandboxed"
+        };
+        let asks = if server.trusted {
+            "runs without asking"
+        } else {
+            "asks"
+        };
+        println!("  {}  {name:<14} {kind}; {asks}", state(server.approved));
+    }
+    println!("Skills (names and descriptions are listed to Claude only when a task needs them)");
+    for (name, skill) in &registry.skills {
+        println!(
+            "  {}  {name:<34} ~{} tokens listed",
+            state(skill.approved),
+            (name.len() + skill.description.len()) / 4
+        );
+    }
+    println!(
+        "Also: forge code mode, project notes, repository tools, subagents (explorer, reviewer; read-only)."
+    );
+    Ok(())
+}
+
 fn dispatch() -> Result<bool> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let verb = args.first().map_or("", String::as_str);
@@ -297,10 +359,48 @@ fn dispatch() -> Result<bool> {
                 .into());
         }
         "doctor" => doctor()?,
+        "capabilities" => capabilities(rest)?,
+        // Started by Claude for a sandboxed local MCP server.
+        "mcp-sandbox" => {
+            use std::os::unix::process::CommandExt;
+            let name = rest.first().ok_or("A server name is required")?;
+            let registry = caps::Registry::load();
+            let server = registry.mcp.get(name).filter(|s| s.approved);
+            let command = &server.ok_or("That server is not approved")?.command;
+            let argv = caps::sandboxed(name, command)?;
+            return Err(std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .exec()
+                .into());
+        }
+        // What a note's verification runs: the command, inside the sandbox.
+        "check" => {
+            let line = rest
+                .iter()
+                .skip_while(|a| *a == "--")
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ran = sandbox::shell(&here, &line, 600, false)?;
+            print!("{}", ran.output);
+            return Ok(ran.code == 0);
+        }
+        "learn" => {
+            let check = rest
+                .get(1)
+                .filter(|_| rest.first().is_some_and(|a| a == "--check"));
+            let files = rest.get(3..).unwrap_or(&[]);
+            println!(
+                "{}",
+                learn::repaired(check.ok_or("--check is required")?, files)?
+            );
+        }
         "ls" => {
             for s in Client::connect()?.sessions()? {
                 let field = |key: &str| s[key].as_str().unwrap_or("").to_owned();
-                println!(
+                // A closed pipe, as from `| head`, is not an error.
+                let _ = writeln!(
+                    std::io::stdout(),
                     "{}  {:<11} {}  {}",
                     &field("id")[..8],
                     field("status"),

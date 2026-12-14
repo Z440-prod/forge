@@ -23,9 +23,10 @@ fn tools(read_only: bool, with_code: bool) -> Value {
         json!({"name": "run", "description": "Run a shell command in the project sandbox (no network, project at /repo).",
             "inputSchema": {"type": "object", "properties": {"command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Seconds, at most 900"}}, "required": ["command"]}}),
-        json!({"name": "remember", "description": "Save one durable, non-obvious project discovery to the user's notes. It is stored as unverified.",
+        json!({"name": "remember", "description": "Save one durable, non-obvious project discovery to the user's notes. Give `check` and `depends` when a command proves it depends on those files; otherwise it is stored as unverified.",
             "inputSchema": {"type": "object", "properties": {"text": {"type": "string"},
-                "depends": {"type": "array", "items": {"type": "string"}, "description": "Files it is true about"}},
+                "depends": {"type": "array", "items": {"type": "string"}, "description": "Files it is true about"},
+                "check": {"type": "string", "description": "A shell command that passes, and fails without those files"}},
                 "required": ["text"]}}),
         json!({"name": "approve", "description": "Answers Claude Code's permission prompts.",
             "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"},
@@ -62,24 +63,16 @@ fn ask(session: &str, request: &Value) -> Value {
     }
 }
 
-fn remember(args: &Value) -> Result<Value> {
-    let mut words = vec!["--class".to_owned(), "finding".into()];
-    for file in args["depends"]
+fn remember(scope: &Scope, args: &Value) -> Result<Value> {
+    let files: Vec<String> = args["depends"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .take(8)
-    {
-        words.extend(["--depends".into(), file.to_owned()]);
-    }
-    let text = args["text"].as_str().unwrap_or("").replace('\n', " ");
-    if text.starts_with("--") || text.len() > 2000 {
-        return Err("A note is one plain statement of at most 2000 characters".into());
-    }
-    // No check command is passed on: it would run outside the sandbox.
-    words.push(text);
-    autorouter_runtime::fusion::knowledge::record(&words).map_err(crate::util::shared)
+        .map(str::to_owned)
+        .collect();
+    let text = args["text"].as_str().unwrap_or("");
+    crate::learn::save(&scope.root, text, &files, args["check"].as_str())
 }
 
 fn call(scope: &Scope, session: &str, name: &str, args: &Value) -> Result<Value> {
@@ -89,7 +82,7 @@ fn call(scope: &Scope, session: &str, name: &str, args: &Value) -> Result<Value>
             code::execute(scope.clone(), args["program"].as_str().unwrap_or(""), limit)?
         }
         "run" => code::tool(scope, "run", args)?,
-        "remember" => remember(args)?,
+        "remember" => remember(scope, args)?,
         "approve" => ask(session, args),
         _ => return Err(format!("There is no tool named {name}").into()),
     })

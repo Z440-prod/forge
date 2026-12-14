@@ -46,6 +46,21 @@ pub fn choose(prompt: &str, failures: u8) -> Choice {
     }
 }
 
+/// What an operator-chosen profile runs on.
+pub fn for_profile(profile: crate::profile::Profile) -> Choice {
+    use crate::profile::Profile;
+    let (model, effort) = match profile {
+        Profile::Quick => ("haiku", "low"),
+        Profile::Standard => ("sonnet", "medium"),
+        Profile::Deep => ("opus", "high"),
+    };
+    Choice {
+        model: model.into(),
+        effort: effort.into(),
+        reason: "chosen profile".into(),
+    }
+}
+
 /// Within a conversation the model only moves up: moving down would discard the prompt cache to
 /// save little.
 pub fn follow_up(current: &Choice, prompt: &str, failures: u8) -> Choice {

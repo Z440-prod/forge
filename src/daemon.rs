@@ -1,13 +1,16 @@
 //! The persistent runtime: sessions that outlive their terminals. Only prompts a person submitted
 //! are ever sent, so an idle daemon consumes no allowance.
 
+use crate::caps::Registry;
 use crate::claude::{self, Mode, Spec};
+use crate::learn;
+use crate::profile::{self, Delegation, Profile};
 use crate::route::{self, Choice};
 use crate::sandbox::kill_group;
 use crate::util::{Result, clip, now, socket_path, state_dir, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -51,13 +54,43 @@ pub struct Meta {
     pub status: String,
     pub queue: VecDeque<String>,
     pub usage: Usage,
+    #[serde(default)]
+    pub profile: Profile,
+    #[serde(default)]
+    pub profile_manual: bool,
+    #[serde(default)]
+    pub delegation: Delegation,
+    /// Capabilities this conversation has; it only grows unless the operator drops one.
+    #[serde(default)]
+    pub active: BTreeSet<String>,
+    #[serde(default)]
+    pub dropped: BTreeSet<String>,
+    /// Tokens the last request carried.
+    #[serde(default)]
+    pub context: u64,
+    /// What Claude reported about each MCP server at start.
+    #[serde(default)]
+    pub mcp: BTreeMap<String, String>,
 }
 
 struct Worker {
     stdin: ChildStdin,
     pid: u32,
     generation: u64,
-    config: (String, String, Mode),
+    config: String,
+}
+
+/// Anything here differing means the worker must be restarted to match.
+fn configuration(meta: &Meta) -> String {
+    format!(
+        "{} {} {:?} {} {} {:?}",
+        meta.model,
+        meta.effort,
+        meta.mode,
+        meta.code_mode,
+        meta.profile == Profile::Quick,
+        meta.active
+    )
 }
 
 struct Session {
@@ -71,6 +104,12 @@ struct Session {
     sent_notes: Option<String>,
     touched: Instant,
     turn: Option<Instant>,
+    /// Checks that are failing, with what had changed when each first did.
+    broken: BTreeMap<String, BTreeMap<String, String>>,
+    /// Commands of `run` calls that have not returned.
+    running: HashMap<String, String>,
+    changed_at_start: BTreeMap<String, String>,
+    passed: bool,
 }
 
 impl Session {
@@ -84,7 +123,30 @@ impl Session {
             sent_notes: None,
             touched: Instant::now(),
             turn: None,
+            broken: BTreeMap::new(),
+            running: HashMap::new(),
+            changed_at_start: BTreeMap::new(),
+            passed: false,
         }
+    }
+
+    /// Notes a check's outcome. Returns the files that repaired it, when it just went from failing
+    /// to passing with edits in between.
+    fn checked(&mut self, command: &str, exit: i64) -> Option<Vec<String>> {
+        if !learn::is_check(command) {
+            return None;
+        }
+        if exit != 0 {
+            if !self.broken.contains_key(command) {
+                let now = learn::changes(&self.meta.root);
+                self.broken.insert(command.into(), now);
+            }
+            return None;
+        }
+        self.passed = true;
+        let before = self.broken.remove(command)?;
+        let files = learn::between(&before, &learn::changes(&self.meta.root));
+        (!files.is_empty() && files.len() <= 8).then_some(files)
     }
 }
 
@@ -188,7 +250,11 @@ fn start_worker(shared: &Shared, hub: &mut Hub, id: &str) -> Result<()> {
     let generation = hub.counter;
     let session = hub.sessions.get_mut(id).ok_or("No such session")?;
     let meta = session.meta.clone();
+    let registry = Registry::load();
     let mut child = claude::spawn(&Spec {
+        profile: meta.profile,
+        active: &meta.active,
+        registry: &registry,
         root: &meta.root,
         session: &meta.id,
         resume: meta.started,
@@ -207,7 +273,7 @@ fn start_worker(shared: &Shared, hub: &mut Hub, id: &str) -> Result<()> {
         stdin,
         pid: child.id(),
         generation,
-        config: (meta.model, meta.effort, meta.mode),
+        config: configuration(&meta),
     });
     let tail = Arc::new(Mutex::new(Vec::new()));
     let held = tail.clone();
@@ -266,6 +332,13 @@ fn on_event(shared: &Shared, id: &str, generation: u64, event: Value) {
         "delta" | "thinking" => hub.broadcast(id, &event),
         "init" => {
             session.meta.started = true;
+            session.meta.mcp = event["mcp"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| Some((s["name"].as_str()?.into(), s["status"].as_str()?.into())))
+                .filter(|(name, _): &(String, String)| name != "forge")
+                .collect();
             let billed = event["key_source"] != "none" && !session.meta.allow_billed;
             hub.record(id, &event);
             if billed {
@@ -301,17 +374,38 @@ fn on_event(shared: &Shared, id: &str, generation: u64, event: Value) {
             session.sent_notes = None;
             hub.record(id, &event);
         }
-        "tool_result" => {
-            if let Ok(result) = serde_json::from_str::<Value>(event["text"].as_str().unwrap_or(""))
-                && let Some(code) = result["code"].as_i64()
+        "tool" => {
+            let input = &event["input"];
+            if event["name"] == "mcp__forge__run"
+                && let (Some(call), Some(command)) =
+                    (event["id"].as_str(), input["command"].as_str())
             {
-                session.meta.failures = if code == 0 {
-                    0
-                } else {
-                    session.meta.failures.saturating_add(1)
-                };
+                session.running.insert(call.into(), command.into());
             }
             hub.record(id, &event);
+        }
+        "tool_result" => {
+            let mut repaired = Vec::new();
+            if let Some(command) = event["id"].as_str().and_then(|c| session.running.remove(c))
+                && let Some(exit) = event["exit"].as_i64()
+                && let Some(files) = session.checked(&command, exit)
+            {
+                repaired.push((command, files));
+            }
+            for call in event["calls"].as_array().into_iter().flatten() {
+                let target = call["target"].as_str().unwrap_or("");
+                if call["tool"] == "run"
+                    && let Some(exit) = call["exit"].as_i64()
+                    && let Some(files) = session.checked(target, exit)
+                {
+                    repaired.push((target.to_owned(), files));
+                }
+            }
+            let root = session.meta.root.clone();
+            hub.record(id, &event);
+            for (check, files) in repaired {
+                remember(shared.clone(), id.to_owned(), root.clone(), check, files);
+            }
         }
         "turn" => {
             let usage = &event["usage"];
@@ -323,12 +417,45 @@ fn on_event(shared: &Shared, id: &str, generation: u64, event: Value) {
             total.output += add("output_tokens");
             total.requests += event["requests"].as_u64().unwrap_or(0);
             session.meta.turns += 1;
+            if let Some(last) = usage["iterations"].as_array().and_then(|i| i.last()) {
+                let part = |key: &str| last[key].as_u64().unwrap_or(0);
+                session.meta.context = part("input_tokens")
+                    + part("cache_read_input_tokens")
+                    + part("cache_creation_input_tokens");
+            }
+            // Only a check left failing after edits counts against the model; a command that
+            // fails while looking around means nothing.
+            if !session.broken.is_empty()
+                && learn::changes(&session.meta.root) != session.changed_at_start
+            {
+                session.meta.failures = session.meta.failures.saturating_add(1);
+            } else if session.passed && session.broken.is_empty() {
+                session.meta.failures = 0;
+            }
             hub.record(id, &event);
             finish(&mut hub, id, "idle");
             pump(shared, &mut hub, id);
         }
         _ => hub.record(id, &event),
     }
+}
+
+/// Saves a repair to the shared notes, in its own process: recording reads the working directory.
+fn remember(shared: Shared, id: String, root: PathBuf, check: String, files: Vec<String>) {
+    std::thread::spawn(move || {
+        let saved = std::env::current_exe().and_then(|forge| {
+            std::process::Command::new(forge)
+                .args(["learn", "--check", &check, "--"])
+                .args(&files)
+                .current_dir(&root)
+                .stdin(std::process::Stdio::null())
+                .output()
+        });
+        if saved.is_ok_and(|o| o.status.success()) {
+            let text = format!("Saved a verified repair of `{check}` to the project notes.");
+            lock(&shared).note(&id, text);
+        }
+    });
 }
 
 fn finish(hub: &mut Hub, id: &str, status: &str) {
@@ -377,9 +504,21 @@ fn pump(shared: &Shared, hub: &mut Hub, id: &str) {
     let Some(prompt) = session.meta.queue.pop_front() else {
         return;
     };
+    session.changed_at_start = learn::changes(&session.meta.root);
+    session.passed = false;
     let meta = &mut session.meta;
+    if !meta.profile_manual {
+        let asked = Profile::classify(&prompt, meta.failures);
+        meta.profile = if meta.turns == 0 {
+            asked
+        } else {
+            meta.profile.max(asked)
+        };
+    }
     if !meta.manual {
-        let choice = if meta.turns == 0 {
+        let choice = if meta.profile_manual {
+            route::for_profile(meta.profile)
+        } else if meta.turns == 0 {
             route::choose(&prompt, meta.failures)
         } else {
             let held = Choice {
@@ -392,7 +531,10 @@ fn pump(shared: &Shared, hub: &mut Hub, id: &str) {
         meta.model = choice.model;
         meta.effort = choice.effort;
     }
-    let wanted = (meta.model.clone(), meta.effort.clone(), meta.mode);
+    let wanted = profile::wanted(&prompt, meta.profile, meta.delegation, &Registry::load());
+    meta.active
+        .extend(wanted.difference(&meta.dropped).cloned());
+    let wanted = configuration(meta);
     if session.worker.as_ref().is_some_and(|w| w.config != wanted) {
         hub.stop_worker(id);
     }
@@ -408,12 +550,17 @@ fn pump(shared: &Shared, hub: &mut Hub, id: &str) {
     let Some(session) = hub.sessions.get_mut(id) else {
         return;
     };
-    let recalled = autorouter_runtime::recall::turn(
-        &session.meta.root,
-        "anthropic",
-        &prompt,
-        &mut session.notes,
-    );
+    // A command for Claude Code itself must arrive alone.
+    let recalled = (!prompt.starts_with('/'))
+        .then(|| {
+            autorouter_runtime::recall::turn(
+                &session.meta.root,
+                "anthropic",
+                &prompt,
+                &mut session.notes,
+            )
+        })
+        .flatten();
     // Unchanged notes are already in the conversation.
     let context = recalled.filter(|text| session.sent_notes.as_ref() != Some(text));
     if let Some(text) = &context {
@@ -470,6 +617,41 @@ fn settings(meta: &mut Meta, request: &Value) -> Result<()> {
     if let Some(mode) = request["mode"].as_str() {
         meta.mode = Mode::parse(mode).ok_or("Mode is read, edit or ask")?;
     }
+    if let Some(name) = request["profile"].as_str() {
+        if name == "auto" {
+            meta.profile_manual = false;
+        } else {
+            meta.profile =
+                Profile::parse(name).ok_or("Profile is quick, standard, deep or auto")?;
+            meta.profile_manual = true;
+        }
+    }
+    if let Some(policy) = request["agents"].as_str() {
+        meta.delegation = Delegation::parse(policy).ok_or("Agents is off, auto or on")?;
+        if meta.delegation == Delegation::Off {
+            meta.active.remove(profile::AGENTS);
+        }
+    }
+    for name in request["use"]
+        .as_str()
+        .into_iter()
+        .flat_map(|s| s.split(','))
+    {
+        let registry = Registry::load();
+        let known = [profile::SKILLS, profile::AGENTS].contains(&name)
+            || registry.mcp.get(name).is_some_and(|s| s.approved);
+        if !known {
+            return Err(
+                format!("{name} is not an approved capability; see forge capabilities").into(),
+            );
+        }
+        meta.active.insert(name.into());
+        meta.dropped.remove(name);
+    }
+    if let Some(name) = request["drop"].as_str() {
+        meta.active.remove(name);
+        meta.dropped.insert(name.into());
+    }
     if let Some(code_mode) = request["code_mode"].as_bool() {
         meta.code_mode = code_mode;
     }
@@ -518,6 +700,13 @@ fn handle(shared: &Shared, client: u64, out: &SyncSender<String>, request: &Valu
                 status: "idle".into(),
                 queue: VecDeque::new(),
                 usage: Usage::default(),
+                profile: Profile::default(),
+                profile_manual: false,
+                delegation: Delegation::default(),
+                active: BTreeSet::new(),
+                dropped: BTreeSet::new(),
+                context: 0,
+                mcp: BTreeMap::new(),
             };
             settings(&mut meta, request)?;
             let id = meta.id.clone();
