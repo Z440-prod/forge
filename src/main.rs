@@ -251,7 +251,7 @@ fn doctor() -> Result<()> {
     std::fs::create_dir_all(&probe)?;
     std::fs::create_dir_all(probe.join(".git"))?;
     let check = "test ! -e \"$HOME/.ssh\" && test ! -e /home && ! touch .git/x 2>/dev/null \
-                 && test $(ls /sys/class/net 2>/dev/null | wc -l) -le 1 && touch ok";
+                 && test $(tail -n +3 /proc/net/dev | grep -vc ' lo:') -eq 0 && touch ok";
     let ran = sandbox::shell(&probe, check, 20, true);
     let _ = std::fs::remove_dir_all(&probe);
     match ran {

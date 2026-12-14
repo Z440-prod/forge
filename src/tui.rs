@@ -847,6 +847,12 @@ pub fn run(id: String, root: &str) -> Result<String> {
     let (inputs, queued) = channel();
     let paused = Arc::new(AtomicBool::new(false));
     let idle = Arc::new(AtomicBool::new(false));
+    // While the official client owns the terminal, its Ctrl+C must not end this one. Catching
+    // (not ignoring) the signal leaves the default in place for child processes.
+    signal_hook::flag::register(
+        signal_hook::consts::SIGINT,
+        Arc::new(AtomicBool::new(false)),
+    )?;
     let mut terminal = enter()?;
     read_terminal(inputs.clone(), paused.clone(), idle.clone());
     let result = event_loop(&mut terminal, id, root, &inputs, queued, &paused, &idle);
