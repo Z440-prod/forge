@@ -1,0 +1,26 @@
+[package]
+name = "forge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+description = "A persistent, sandboxed environment around the official Claude Code"
+
+[dependencies]
+# Pinned to the frozen Velocity release fusion-8f7f966; Forge never builds from its working tree.
+autorouter-core = { git = "file:///home/z440/Projects/autorouter-public-52cqmze0/.git", rev = "8f7f96610a3fa894298e4fe995223be6752fa58c" }
+autorouter-runtime = { git = "file:///home/z440/Projects/autorouter-public-52cqmze0/.git", rev = "8f7f96610a3fa894298e4fe995223be6752fa58c" }
+crossterm = "0.29"
+ratatui = "0.30"
+regex = "1"
+rquickjs = "0.15"
+rustix = { version = "1", features = ["fs", "net", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

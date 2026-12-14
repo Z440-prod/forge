@@ -1,0 +1,235 @@
+//! Commands and file access confined to one project: Velocity's Bubblewrap line (no network, no
+//! capabilities, cleared environment) over the live working tree.
+
+use crate::util::{Result, clip, shared, state_dir};
+use autorouter_core::validity::{credential_like, digest};
+use autorouter_runtime::fusion::{git, toolchain};
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const OUTPUT: usize = 24_000;
+
+pub struct Ran {
+    pub code: i32,
+    pub output: String,
+    pub timed_out: bool,
+}
+
+/// Paths a sandboxed command may read but not change: history, hooks and agent configuration.
+const PROTECTED: [&str; 4] = [".git", ".claude", ".mcp.json", ".codex"];
+
+pub fn argv(root: &Path, command: &[String], seconds: u64, writable: bool) -> Result<Vec<String>> {
+    let state = state_dir()?;
+    let found = toolchain::discover(root);
+    let tools = if found.is_empty() {
+        None
+    } else {
+        Some(toolchain::resolve(&found, &state).map_err(shared)?)
+    };
+    let build = state
+        .join("build")
+        .join(&digest(root.as_os_str().as_encoded_bytes())[..16]);
+    std::fs::create_dir_all(&build)?;
+    let mut args = git::verification_argv(
+        command,
+        root,
+        seconds as f64,
+        &git::Sandbox {
+            writable,
+            mounts: &[],
+            toolchain: tools.as_ref(),
+            build: tools.as_ref().map(|_| build.as_path()),
+        },
+    )
+    .map_err(shared)?;
+    let tree = root.to_str().ok_or("The project path is not valid UTF-8")?;
+    let after = args
+        .windows(3)
+        .position(|w| w[1] == tree && w[2] == "/repo")
+        .ok_or("The sandbox command has no project mount")?
+        + 3;
+    let binds: Vec<String> = PROTECTED
+        .iter()
+        .filter(|name| root.join(name).exists())
+        .flat_map(|name| {
+            [
+                "--ro-bind".into(),
+                format!("{tree}/{name}"),
+                format!("/repo/{name}"),
+            ]
+        })
+        .collect();
+    args.splice(after..after, binds);
+    Ok(args)
+}
+
+pub fn kill_group(pid: u32) {
+    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
+fn collect(
+    mut stream: impl Read + Send + 'static,
+    into: Arc<Mutex<Vec<u8>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stream.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let Ok(mut all) = into.lock() else { break };
+            if all.len() < 4 * OUTPUT {
+                all.extend_from_slice(&chunk[..n]);
+            }
+        }
+    })
+}
+
+/// Runs a shell command line inside the sandbox.
+pub fn shell(root: &Path, line: &str, seconds: u64, writable: bool) -> Result<Ran> {
+    let command = ["sh".into(), "-c".into(), line.to_owned()];
+    let args = argv(root, &command, seconds, writable)?;
+    let mut child = Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let all = Arc::new(Mutex::new(Vec::new()));
+    let readers = [
+        child.stdout.take().map(|s| collect(s, all.clone())),
+        child.stderr.take().map(|s| collect(s, all.clone())),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut pause = Duration::from_millis(2);
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait()? {
+            break (status.code().unwrap_or(-1), false);
+        }
+        if Instant::now() > deadline {
+            kill_group(child.id());
+            let _ = child.wait();
+            break (-1, true);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
+    };
+    for reader in readers.into_iter().flatten() {
+        let _ = reader.join();
+    }
+    let bytes = all.lock().map(|a| a.clone()).unwrap_or_default();
+    Ok(Ran {
+        code: status,
+        output: clip(&String::from_utf8_lossy(&bytes), OUTPUT),
+        timed_out,
+    })
+}
+
+/// A project-relative path that stays inside the project, symlinks included, and is neither
+/// repository metadata nor credential-like.
+pub fn inside(root: &Path, relative: &str) -> Result<PathBuf> {
+    let path = Path::new(relative);
+    let plain = !relative.is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !plain {
+        return Err(format!("{relative}: use a path inside the project").into());
+    }
+    if credential_like(relative) {
+        return Err(format!(
+            "{relative}: repository metadata and credential files are not available"
+        )
+        .into());
+    }
+    let root = root.canonicalize()?;
+    let full = root.join(path);
+    // The deepest part that exists decides where the rest would really land.
+    let mut existing = full.as_path();
+    while existing.symlink_metadata().is_err() {
+        existing = existing.parent().ok_or("The path has no parent")?;
+    }
+    let real = existing
+        .canonicalize()
+        .map_err(|_| format!("{relative}: a symlink on this path leads nowhere"))?;
+    if !real.starts_with(&root)
+        || real
+            .strip_prefix(&root)
+            .is_ok_and(|r| credential_like(&r.to_string_lossy()))
+    {
+        return Err(format!("{relative}: leads outside the project").into());
+    }
+    Ok(full)
+}
+
+/// Writes may not touch history or agent configuration at any depth.
+pub fn writable(relative: &str) -> Result<()> {
+    if Path::new(relative).components().any(|c| {
+        PROTECTED
+            .iter()
+            .any(|p| c.as_os_str().eq_ignore_ascii_case(p))
+    }) {
+        return Err(format!(
+            "{relative}: repository and agent configuration cannot be changed here"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Host git, for reading only: repository settings cannot start a monitor, pager or diff driver.
+pub fn git_read(root: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--no-pager",
+            "-C",
+        ])
+        .arg(root)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(clip(&String::from_utf8_lossy(&output.stderr), 600).into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_that_leave_the_project_are_refused() {
+        let base = std::env::temp_dir().join(format!("forge-path-{}", std::process::id()));
+        let root = base.join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("out")).unwrap();
+        std::os::unix::fs::symlink("/nowhere/x", root.join("dangling")).unwrap();
+        assert!(inside(&root, "src/new/file.rs").is_ok());
+        for bad in [
+            "../x",
+            "/etc/passwd",
+            "out/passwd",
+            "dangling",
+            ".git/hooks/x",
+            ".env",
+            "a/id_rsa",
+            "",
+        ] {
+            assert!(inside(&root, bad).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
