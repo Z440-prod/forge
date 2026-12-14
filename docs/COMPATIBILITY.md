@@ -212,7 +212,7 @@ this release, the same for `claude`.
 | A `y` typed as the question appeared approved it | `y` is ignored for 600 ms | `tui::tests` |
 | Up/Down discarded the unsent draft | draft is restored | `tui::tests` |
 | `/claude` opened an unrestricted client whatever the boundary | goes through `forge`, so your choice applies | code path only |
-| A daemon from an older build kept serving after an install | replaced when no turn is running | checked at install |
+| A daemon from an older build kept serving after an install | replaced when no turn is running | live, temporary state directory |
 
 ## Not done
 

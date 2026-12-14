@@ -42,6 +42,10 @@ clients are Claude Code's own matter.
 checks against `claude`, no model call, needs `pip install pyte`); `tests/tui_pty.py` for `native`
 (uses allowance; not rerun for 0.3.0).
 
+**Release gates, build 4612aa6:** `cargo test`, strict Clippy, `cargo fmt --check`, `cargo audit`
+(344 crate dependencies, no advisories), `tests/parity.py` 31/31 on the release binary. Install,
+rollback to 0d15793 and restore were run. Velocity was not touched.
+
 **Rollback.** `scripts/rollback.sh 0d15793` (0.2.0) or `e4e0cee` (V1).
 
 **Not verified:** phone connection, SSH from another machine, fast mode, compaction, fork/rewind/export,
