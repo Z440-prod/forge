@@ -63,8 +63,55 @@ pub fn argv(root: &Path, command: &[String], seconds: u64, writable: bool) -> Re
             ]
         })
         .collect();
+    let mut binds = binds;
+    // Credential files read as empty: the project is mounted whole, so refusing them in the file
+    // tools alone would not keep them from a shell command.
+    for hidden in credentials(root)? {
+        binds.extend([
+            "--ro-bind".into(),
+            "/dev/null".into(),
+            format!("/repo/{hidden}"),
+        ]);
+    }
     args.splice(after..after, binds);
     Ok(args)
+}
+
+/// Credential-like files anywhere in the project, ignored ones included.
+fn credentials(root: &Path) -> Result<Vec<String>> {
+    const ENTRIES: usize = 200_000;
+    const FOUND: usize = 500;
+    let mut found = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    let mut seen = 0;
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&directory)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > ENTRIES || found.len() > FOUND {
+                return Err("The project is too large to check for credential files".into());
+            }
+            let relative = directory.join(entry.file_name());
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                // Build output and dependencies are large and are not where keys are kept.
+                if !matches!(name.to_str(), Some(".git" | "target" | "node_modules")) {
+                    pending.push(relative);
+                }
+            } else if kind.is_file()
+                && let Some(text) = relative.to_str()
+                && credential_like(text)
+            {
+                found.push(text.to_owned());
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub fn kill_group(pid: u32) {
@@ -209,6 +256,32 @@ pub fn git_read(root: &Path, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_files_read_as_empty_inside_the_sandbox() {
+        let root = std::env::temp_dir().join(format!("forge-hide-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("deploy")).unwrap();
+        std::fs::write(root.join(".env"), "KEY=hidden-1").unwrap();
+        std::fs::write(root.join("deploy/id_rsa"), "hidden-2").unwrap();
+        std::fs::write(root.join("plain.txt"), "visible").unwrap();
+        let ran = shell(
+            &root,
+            "cat .env deploy/id_rsa plain.txt; echo x > .env",
+            20,
+            true,
+        )
+        .unwrap();
+        assert!(
+            ran.output.contains("visible") && !ran.output.contains("hidden"),
+            "{}",
+            ran.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "KEY=hidden-1"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn paths_that_leave_the_project_are_refused() {

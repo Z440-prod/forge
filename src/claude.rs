@@ -117,7 +117,8 @@ pub fn arguments(spec: &Spec) -> Result<Vec<String>> {
     };
     let settings = json!({"permissions": {"deny": [
         "Read(~/.claude/.credentials.json)", "Read(~/.codex/auth.json)", "Read(~/.ssh/**)",
-        "Read(**/.env)", "Read(**/.env.*)"
+        "Read(**/.env)", "Read(**/.env.*)", "Read(**/id_rsa*)", "Read(**/id_ed25519*)", "Read(**/*.pem)",
+        "Read(**/*.key)", "Read(**/.netrc)", "Read(**/.npmrc)", "Read(**/.pypirc)", "Read(**/*credentials*.json)"
     ]}});
     let mut args: Vec<String> = [
         "-p",
