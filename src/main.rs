@@ -15,6 +15,12 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use util::{Result, state_dir};
 
+/// The revision this binary was installed from.
+pub const BUILD: &str = match option_env!("FORGE_BUILD") {
+    Some(build) => build,
+    None => "dev",
+};
+
 const USAGE: &str = "forge: a persistent, sandboxed environment around the official Claude Code
 
   forge [DIR]                     open the newest session for this project, or start one
@@ -216,18 +222,10 @@ fn headless(options: &Options) -> Result<bool> {
                 }
                 return Ok(event["ok"] == true);
             }
-            // The turn ended without a result: cancelled, limited or the worker died.
-            "state" if seen_prompt => {
-                let status = event["session"]["status"].as_str().unwrap_or("");
-                if matches!(status, "interrupted" | "limited") {
-                    return Ok(false);
-                }
-            }
-            "state" => {
-                let status = event["session"]["status"].as_str().unwrap_or("");
-                if status == "interrupted" {
-                    return Ok(false);
-                }
+            // Cancelled, limited or the worker died: no result is coming.
+            "ended" if seen_prompt => return Ok(false),
+            "state" if !seen_prompt && event["session"]["status"] == "interrupted" => {
+                return Ok(false);
             }
             _ => {}
         }
@@ -273,7 +271,7 @@ fn dispatch() -> Result<bool> {
     let here = std::env::current_dir()?;
     match verb {
         "-h" | "--help" | "help" => println!("{USAGE}"),
-        "-V" | "--version" => println!("forge {}", env!("CARGO_PKG_VERSION")),
+        "-V" | "--version" => println!("forge {} ({BUILD})", env!("CARGO_PKG_VERSION")),
         "daemon" => daemon::run()?,
         "mcp" => {
             let value = |name: &str| {
@@ -333,11 +331,13 @@ fn dispatch() -> Result<bool> {
         "status" => match Client::existing() {
             Ok(mut client) => {
                 let pong = client.request(&json!({"op": "ping"}))?;
-                println!(
-                    "running, pid {}, version {}",
-                    pong["pid"],
-                    pong["version"].as_str().unwrap_or("")
-                );
+                let build = pong["build"].as_str().unwrap_or("?");
+                println!("running, pid {}, build {build}", pong["pid"]);
+                if build != BUILD {
+                    println!(
+                        "this client is build {BUILD}; `forge shutdown` when no turn is running to switch"
+                    );
+                }
             }
             Err(_) => println!("not running"),
         },

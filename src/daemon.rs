@@ -152,6 +152,14 @@ impl Hub {
         self.record(id, &json!({"ev": "note", "text": text.into()}));
     }
 
+    /// A turn that stops without a result. Attached clients are told it is over.
+    fn abort(&mut self, id: &str, why: String, status: &str) {
+        self.stop_worker(id);
+        self.note(id, why);
+        self.record(id, &json!({"ev": "ended", "status": status}));
+        finish(self, id, status);
+    }
+
     /// Ends the worker process. A later prompt resumes the same conversation in a new one.
     fn stop_worker(&mut self, id: &str) {
         let Some(session) = self.sessions.get_mut(id) else {
@@ -261,12 +269,11 @@ fn on_event(shared: &Shared, id: &str, generation: u64, event: Value) {
             let billed = event["key_source"] != "none" && !session.meta.allow_billed;
             hub.record(id, &event);
             if billed {
-                hub.stop_worker(id);
-                hub.note(
+                hub.abort(
                     id,
-                    "Stopped: Claude reported an API key, which would bill separately.",
+                    "Stopped: Claude reported an API key, which would bill separately.".into(),
+                    "idle",
                 );
-                finish(&mut hub, id, "idle");
             }
         }
         "limit" => {
@@ -277,17 +284,16 @@ fn on_event(shared: &Shared, id: &str, generation: u64, event: Value) {
                 .is_some_and(|s| !s.starts_with("allowed"));
             hub.broadcast(id, &event);
             if overage || refused {
-                hub.stop_worker(id);
                 let why = if overage {
                     "it would now use paid usage credits"
                 } else {
                     "the plan's limit is reached"
                 };
-                hub.note(
+                hub.abort(
                     id,
                     format!("Stopped because {why}. Queued work waits for /resume."),
+                    "limited",
                 );
-                finish(&mut hub, id, "limited");
             }
         }
         "compacted" => {
@@ -350,11 +356,11 @@ fn worker_ended(shared: &Shared, id: &str, generation: u64, code: i32, errors: &
         session.meta.started = true;
     }
     if busy {
-        hub.note(
+        hub.abort(
             id,
             format!("Claude exited with code {code}. {}", clip(errors, 800)),
+            "interrupted",
         );
-        finish(&mut hub, id, "interrupted");
     } else {
         hub.state(id);
     }
@@ -393,11 +399,10 @@ fn pump(shared: &Shared, hub: &mut Hub, id: &str) {
     if hub.sessions.get(id).is_some_and(|s| s.worker.is_none())
         && let Err(error) = start_worker(shared, hub, id)
     {
-        hub.note(id, error.to_string());
         if let Some(session) = hub.sessions.get_mut(id) {
             session.meta.queue.push_front(prompt);
         }
-        finish(hub, id, "interrupted");
+        hub.abort(id, error.to_string(), "interrupted");
         return;
     }
     let Some(session) = hub.sessions.get_mut(id) else {
@@ -426,9 +431,7 @@ fn pump(shared: &Shared, hub: &mut Hub, id: &str) {
     hub.record(id, &json!({"ev": "user", "text": prompt, "notes": notes}));
     hub.state(id);
     if !written {
-        hub.note(id, "Claude stopped accepting input.");
-        hub.stop_worker(id);
-        finish(hub, id, "interrupted");
+        hub.abort(id, "Claude stopped accepting input.".into(), "interrupted");
     }
 }
 
@@ -487,7 +490,7 @@ fn handle(shared: &Shared, client: u64, out: &SyncSender<String>, request: &Valu
     match op {
         "ping" => send(
             out,
-            json!({"ev": "pong", "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION")}),
+            json!({"ev": "pong", "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"), "build": crate::BUILD}),
         ),
         "list" => {
             let mut all: Vec<&Meta> = hub.sessions.values().map(|s| &s.meta).collect();
@@ -528,9 +531,10 @@ fn handle(shared: &Shared, client: u64, out: &SyncSender<String>, request: &Valu
                 hub.stop_worker(&id);
             }
             send(out, json!({"ev": "bye"}));
-            std::thread::spawn(|| {
+            let socket = socket_path();
+            std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(2300));
-                if let Ok(socket) = socket_path() {
+                if let Ok(socket) = socket {
                     let _ = std::fs::remove_file(socket);
                 }
                 std::process::exit(0);
@@ -587,12 +591,11 @@ fn handle(shared: &Shared, client: u64, out: &SyncSender<String>, request: &Valu
                     let dropped = session.meta.queue.len();
                     session.meta.queue.clear();
                     if session.turn.is_some() {
-                        hub.stop_worker(&id);
-                        hub.note(
+                        hub.abort(
                             &id,
                             format!("Cancelled. {dropped} queued prompt(s) dropped."),
+                            "idle",
                         );
-                        finish(&mut hub, &id, "idle");
                     } else {
                         hub.state(&id);
                     }
@@ -764,11 +767,14 @@ fn supervise(shared: &Shared, limit: Duration) {
             })
             .collect();
         for (id, running) in overdue {
-            hub.stop_worker(&id);
             if running {
-                hub.note(&id, "Stopped: the turn exceeded its time budget.");
-                finish(&mut hub, &id, "interrupted");
+                hub.abort(
+                    &id,
+                    "Stopped: the turn exceeded its time budget.".into(),
+                    "interrupted",
+                );
             } else {
+                hub.stop_worker(&id);
                 hub.state(&id);
             }
         }

@@ -96,13 +96,17 @@ pub fn arguments(spec: &Spec) -> Result<Vec<String>> {
         server.push("--no-code".into());
     }
     let servers = json!({"mcpServers": {"forge": {"command": forge, "args": server}}});
-    let mut allowed = vec!["mcp__forge__remember"];
+    let mut allowed = Vec::new();
     let tools = if spec.mode == Mode::Read {
         allowed.extend(["mcp__forge__code", "mcp__forge__run"]);
         "Read,Glob,Grep"
     } else {
         if spec.mode == Mode::Edit {
-            allowed.extend(["mcp__forge__code", "mcp__forge__run"]);
+            allowed.extend([
+                "mcp__forge__code",
+                "mcp__forge__run",
+                "mcp__forge__remember",
+            ]);
         }
         "Read,Edit,Write,Glob,Grep,WebSearch"
     };

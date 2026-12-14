@@ -287,6 +287,10 @@ impl App {
                 ));
             }
             "init" => {}
+            "ended" => {
+                self.streaming = None;
+                self.thinking = false;
+            }
             "compacted" => self.note("Claude compacted the conversation."),
             "limit" => {
                 let windows = &event["info"]["unifiedWindows"];
