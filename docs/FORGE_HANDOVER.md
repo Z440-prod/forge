@@ -5,8 +5,10 @@
 An independent review escaped 0.3.0's sealed boundary: in a folder that is not a git repository a
 sandboxed command could create one whose settings host git then ran. Fixed: the sandbox needs a real
 repository that does not hold the home folder, and `.claude`, `.codex` or `.mcp.json` created by a
-command is renamed aside. Still open: a nested `sub/.claude` is not covered; `-w` leaves Forge's
-tools on the main checkout.
+command is mounted read-only. Still open: a new or moved nested folder (`sub/.claude`, a nested
+repository's `.git`) can receive configuration that a later session or host git in that folder
+would act on; `-w` leaves Forge's tools on the main checkout; switching to plan mode inside a
+sealed session keeps the allow rule.
 
 `bench/front.py`, six small tasks, 3 repetitions, Sonnet medium, hidden checks, list-price cost.
 Every arm passed 18/18, so these tasks show no quality difference.

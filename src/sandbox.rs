@@ -210,7 +210,13 @@ impl Placeholders {
         let list = directory.join(&name[..16]);
         for protected in PROTECTED {
             let path = root.join(protected);
-            if path.symlink_metadata().is_ok() {
+            if let Ok(found) = path.symlink_metadata() {
+                // A link can be replaced from inside, and a read-only mount would follow it.
+                if found.is_symlink() {
+                    return Err(
+                        format!("{protected} is a symlink; the sandbox cannot protect it").into(),
+                    );
+                }
                 continue;
             }
             std::fs::OpenOptions::new()
@@ -446,6 +452,8 @@ mod tests {
         ] {
             assert!(!root.join(planted).exists(), "{planted}: {}", ran.output);
         }
+        std::os::unix::fs::symlink("/nowhere", root.join(".claude")).unwrap();
+        assert!(shell(&root, "true", 20, true).is_err());
         assert!(project(&home().unwrap()).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
