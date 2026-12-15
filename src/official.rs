@@ -117,7 +117,8 @@ const SUBCOMMANDS: [&str; 22] = [
 ];
 
 /// Flags that would undo the sealed boundary.
-const UNSEALING: [&str; 11] = [
+const UNSEALING: [&str; 12] = [
+    "--chrome",
     "--cloud",
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
@@ -165,11 +166,11 @@ fn hooks(boundary: Boundary) -> Result<Value> {
     Ok(Value::Object(events))
 }
 
-fn settings(boundary: Boundary) -> Result<Value> {
+fn settings(boundary: Boundary, planning: bool) -> Result<Value> {
     let mut permissions = json!({"deny": claude::credential_rules()});
     // Sealed commands have no network and see only the project, so asking adds nothing; without
     // this a `-p` run is refused and retries, and an interactive one prompts for every command.
-    if boundary == Boundary::Sealed {
+    if boundary == Boundary::Sealed && !planning {
         permissions["allow"] = json!(["mcp__forge__run", "mcp__forge__code"]);
     }
     Ok(json!({"permissions": permissions, "hooks": hooks(boundary)?}))
@@ -255,7 +256,8 @@ pub fn arguments(boundary: Boundary, root: &Path, mut user: Vec<String>) -> Resu
         root.to_string_lossy().into_owned(),
     ];
     let servers = json!({"mcpServers": {"forge": {"command": forge, "args": server}}});
-    let ours = settings(boundary)?;
+    let planning = user.iter().any(|a| a.rsplit('=').next() == Some("plan"));
+    let ours = settings(boundary, planning)?;
     let settings = match take_settings(&mut user)? {
         Some(theirs) => merge(theirs, &ours),
         None => ours,
@@ -539,7 +541,7 @@ mod tests {
         let mut args = words("--settings {\"model\":\"haiku\",\"permissions\":{\"deny\":[\"x\"]}}");
         let theirs = take_settings(&mut args).unwrap().unwrap();
         assert!(args.is_empty());
-        let merged = merge(theirs, &settings(Boundary::Standard).unwrap());
+        let merged = merge(theirs, &settings(Boundary::Standard, false).unwrap());
         assert_eq!(merged["model"], "haiku");
         assert_eq!(merged["permissions"]["deny"][0], "x");
         assert!(merged["hooks"]["SessionStart"].is_array());

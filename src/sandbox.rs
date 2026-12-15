@@ -4,7 +4,7 @@
 use crate::util::{Result, clip, home, shared, state_dir};
 use autorouter_core::validity::{credential_like, digest};
 use autorouter_runtime::fusion::{git, toolchain};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -81,7 +81,15 @@ pub fn argv(root: &Path, command: &[String], seconds: u64, writable: bool) -> Re
     let mut binds = binds;
     // Credential files read as empty: the project is mounted whole, so refusing them in the file
     // tools alone would not keep them from a shell command.
-    for hidden in credentials(root)? {
+    let (hidden_files, nested) = scan(root)?;
+    for name in nested {
+        binds.extend([
+            "--ro-bind".into(),
+            format!("{tree}/{name}"),
+            format!("/repo/{name}"),
+        ]);
+    }
+    for hidden in hidden_files {
         binds.extend([
             "--ro-bind".into(),
             "/dev/null".into(),
@@ -92,11 +100,13 @@ pub fn argv(root: &Path, command: &[String], seconds: u64, writable: bool) -> Re
     Ok(args)
 }
 
-/// Credential-like files anywhere in the project, ignored ones included.
-fn credentials(root: &Path) -> Result<Vec<String>> {
+/// Credential-like files anywhere in the project, ignored ones included, and the nested protected
+/// paths below the top folder.
+fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
     const ENTRIES: usize = 200_000;
     const FOUND: usize = 500;
     let mut found = Vec::new();
+    let mut nested = Vec::new();
     let mut pending = vec![PathBuf::new()];
     let mut seen = 0;
     while let Some(directory) = pending.pop() {
@@ -113,6 +123,13 @@ fn credentials(root: &Path) -> Result<Vec<String>> {
                 continue;
             };
             let name = entry.file_name();
+            if !directory.as_os_str().is_empty()
+                && PROTECTED.iter().any(|p| name.to_str() == Some(p))
+                && !kind.is_symlink()
+                && let Some(text) = relative.to_str()
+            {
+                nested.push(text.to_owned());
+            }
             if kind.is_dir() {
                 // Build output and dependencies are large and are not where keys are kept.
                 if !matches!(name.to_str(), Some(".git" | "target" | "node_modules")) {
@@ -126,7 +143,7 @@ fn credentials(root: &Path) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(found)
+    Ok((found, nested))
 }
 
 pub fn kill_group(pid: u32) {
@@ -156,24 +173,89 @@ fn collect(
 /// Runs a shell command line inside the sandbox.
 pub fn shell(root: &Path, line: &str, seconds: u64, writable: bool) -> Result<Ran> {
     let command = ["sh".into(), "-c".into(), line.to_owned()];
-    let args = argv(root, &command, seconds, writable)?;
-    // A protected path that does not exist yet cannot be mounted read-only, so look again after.
-    let absent: Vec<&str> = PROTECTED
-        .into_iter()
-        .filter(|name| root.join(name).symlink_metadata().is_err())
-        .collect();
-    let mut ran = spawn(args, seconds)?;
-    for name in absent {
-        if root.join(name).symlink_metadata().is_ok() {
-            // Set aside rather than deleted: the client may have written it during the command.
-            let aside = format!("{name}.forge-quarantine-{}", std::process::id());
-            std::fs::rename(root.join(name), root.join(&aside))?;
-            ran.output += &format!(
-                "\nforge: {name} may not be created from the sandbox; it was moved to {aside}"
-            );
-        }
+    let held = if writable {
+        Some(Placeholders::hold(root)?)
+    } else {
+        None
+    };
+    // `chmod` on the mount changes the real folder, which would also stop the cleanup below.
+    let mode = std::fs::metadata(root)?.permissions();
+    let ran = argv(root, &command, seconds, writable).and_then(|args| spawn(args, seconds));
+    std::fs::set_permissions(root, mode)?;
+    if let Some(held) = held {
+        held.release()?;
     }
-    Ok(ran)
+    ran
+}
+
+const EMPTY_MCP: &str = "{\"mcpServers\":{}}\n";
+
+/// A protected path that does not exist cannot be mounted read-only, so an empty one is made for
+/// the length of the command. A list in the state folder outlives a killed run.
+struct Placeholders {
+    root: PathBuf,
+    lock: std::fs::File,
+    list: PathBuf,
+}
+
+impl Placeholders {
+    fn hold(root: &Path) -> Result<Self> {
+        project(root)?;
+        let name = digest(root.as_os_str().as_encoded_bytes());
+        let directory = state_dir()?.join("placeholders");
+        std::fs::create_dir_all(&directory)?;
+        let lock = std::fs::File::create(directory.join(format!("{}.lock", &name[..16])))?;
+        // Shared while a command runs: nobody removes a mount point another run is using.
+        lock.lock_shared()?;
+        let list = directory.join(&name[..16]);
+        for protected in PROTECTED {
+            let path = root.join(protected);
+            if path.symlink_metadata().is_ok() {
+                continue;
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&list)?
+                .write_all(format!("{protected}\n").as_bytes())?;
+            let made = if protected == ".mcp.json" {
+                std::fs::write(&path, EMPTY_MCP)
+            } else {
+                std::fs::create_dir(&path)
+            };
+            if let Err(error) = made
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            lock,
+            list,
+        })
+    }
+
+    /// The last command out removes what is still empty; anything written to meanwhile stays.
+    fn release(self) -> Result<()> {
+        self.lock.unlock()?;
+        if self.lock.try_lock().is_err() {
+            return Ok(());
+        }
+        for name in std::fs::read_to_string(&self.list)
+            .unwrap_or_default()
+            .lines()
+        {
+            let path = self.root.join(name);
+            if name != ".mcp.json" {
+                let _ = std::fs::remove_dir(&path);
+            } else if std::fs::read_to_string(&path).is_ok_and(|text| text == EMPTY_MCP) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let _ = std::fs::remove_file(&self.list);
+        Ok(())
+    }
 }
 
 /// A read-only run in which one project file is empty, to learn whether a command depends on it.
@@ -346,15 +428,24 @@ mod tests {
         assert!(shell(&root, "git init -q", 20, true).is_err());
         assert!(!root.join(".git").exists());
         git_read(&root, &["init", "-q"]).unwrap();
+        std::fs::create_dir_all(root.join("sub/.claude")).unwrap();
         let ran = shell(
             &root,
-            "mkdir .claude && echo {} > .claude/settings.local.json",
+            "mkdir -p .claude; echo {} > .claude/settings.local.json; chmod a-w /repo; \
+             echo {} > sub/.claude/settings.local.json; rm -rf .codex; echo x > .mcp.json; echo tried",
             20,
             true,
         )
         .unwrap();
-        assert!(!root.join(".claude").exists(), "{}", ran.output);
-        assert!(ran.output.contains("may not be created"), "{}", ran.output);
+        assert!(ran.output.contains("tried"), "{}", ran.output);
+        for planted in [
+            ".claude",
+            ".codex",
+            ".mcp.json",
+            "sub/.claude/settings.local.json",
+        ] {
+            assert!(!root.join(planted).exists(), "{planted}: {}", ran.output);
+        }
         assert!(project(&home().unwrap()).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
