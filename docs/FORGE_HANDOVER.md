@@ -1,4 +1,32 @@
-# Forge handover, 2026-12-14 (0.3.0)
+# Forge handover, 2026-12-15 (0.3.1)
+
+## 0.3.1: security fixes, `forge lean`, and a measurement of the front end
+
+An independent review escaped 0.3.0's sealed boundary: in a folder that is not a git repository a
+sandboxed command could create one whose settings host git then ran. Fixed: the sandbox needs a real
+repository that does not hold the home folder, and `.claude`, `.codex` or `.mcp.json` created by a
+command is renamed aside. Still open: a nested `sub/.claude` is not covered; `-w` leaves Forge's
+tools on the main checkout.
+
+`bench/front.py`, six small tasks, 3 repetitions, Sonnet medium, hidden checks, list-price cost.
+Every arm passed 18/18, so these tasks show no quality difference.
+
+| arm | cost | median | requests |
+|---|---|---|---|
+| plain Claude Code, your configuration | $1.82 | 8.5 s | 75 |
+| `forge` standard (0.3.0) | $1.83 | 9.4 s | 73 |
+| `forge lean` | $0.98 | 7.5 s | 69 |
+| plain Claude Code, lean flags (control) | $0.94 | 7.4 s | 64 |
+| `forge sealed` (0.3.0) | $1.10 | 15.0 s | 259 |
+| `forge sealed` (0.3.1) | $0.71 | 8.6 s | 90 |
+
+- Standard mode adds nothing measurable; its tools were never called.
+- Lean's saving is the dropped configuration, not Forge: the plain flags get the same.
+- Sealed now allows its own `run` and `code` without asking.
+- Rows 1, 2 and 5 are from `bench/front-0.3.0.jsonl`, the others from `bench/front-0.3.1.jsonl`,
+  about half an hour apart.
+
+# 0.3.0 (2026-12-14)
 
 ## 0.3.0: the official client is the front end
 
