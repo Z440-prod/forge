@@ -55,8 +55,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "autorouter-core"
-version = "6.2.0"
-source = "git+file:///home/z440/Projects/autorouter-public-52cqmze0/.git?rev=8f7f96610a3fa894298e4fe995223be6752fa58c#8f7f96610a3fa894298e4fe995223be6752fa58c"
+version = "6.2.1"
+source = "git+https://github.com/Z440-prod/autorouter.git?rev=d945ad14657b591e78092e4623074f7f7ebefadb#d945ad14657b591e78092e4623074f7f7ebefadb"
 dependencies = [
  "md-5",
  "regex",
@@ -70,8 +70,8 @@ dependencies = [
 
 [[package]]
 name = "autorouter-providers"
-version = "6.2.0"
-source = "git+file:///home/z440/Projects/autorouter-public-52cqmze0/.git?rev=8f7f96610a3fa894298e4fe995223be6752fa58c#8f7f96610a3fa894298e4fe995223be6752fa58c"
+version = "6.2.1"
+source = "git+https://github.com/Z440-prod/autorouter.git?rev=d945ad14657b591e78092e4623074f7f7ebefadb#d945ad14657b591e78092e4623074f7f7ebefadb"
 dependencies = [
  "regex",
  "reqwest",
@@ -82,8 +82,8 @@ dependencies = [
 
 [[package]]
 name = "autorouter-runtime"
-version = "6.2.0"
-source = "git+file:///home/z440/Projects/autorouter-public-52cqmze0/.git?rev=8f7f96610a3fa894298e4fe995223be6752fa58c#8f7f96610a3fa894298e4fe995223be6752fa58c"
+version = "6.2.1"
+source = "git+https://github.com/Z440-prod/autorouter.git?rev=d945ad14657b591e78092e4623074f7f7ebefadb#d945ad14657b591e78092e4623074f7f7ebefadb"
 dependencies = [
  "autorouter-core",
  "autorouter-providers",

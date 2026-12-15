@@ -25,6 +25,7 @@ Every arm passed 18/18, so these tasks show no quality difference.
 - Standard mode adds nothing measurable; its tools were never called.
 - Lean's saving is the dropped configuration, not Forge: the plain flags get the same.
 - Sealed now allows its own `run` and `code` without asking.
+- Velocity is now pinned to its public repository (`d945ad1`, 6.2.1), not a folder on one machine.
 - Rows 1, 2 and 5 are from `bench/front-0.3.0.jsonl`, the others from `bench/front-0.3.1.jsonl`,
   about half an hour apart.
 
