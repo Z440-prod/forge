@@ -51,6 +51,7 @@ fn text<'a>(args: &'a Value, key: &str) -> &'a str {
 }
 
 fn files(root: &Path, prefix: &str) -> Result<Vec<String>> {
+    sandbox::project(root)?;
     let listed = sandbox::git_read(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
     Ok(listed
         .split('\0')
@@ -142,6 +143,9 @@ pub fn tool(scope: &Scope, name: &str, args: &Value) -> Result<Value> {
             let seconds = args["timeout"].as_u64().unwrap_or(120).clamp(1, 900);
             let ran = sandbox::shell(root, text(args, "command"), seconds, scope.writable)?;
             json!({"code": ran.code, "timed_out": ran.timed_out, "output": ran.output})
+        }
+        "status" | "diff" | "log" if sandbox::project(root).is_err() => {
+            return Err("Git queries need the top folder of a git repository".into());
         }
         "status" => json!(clip(
             &sandbox::git_read(root, &["status", "--short", "--ignore-submodules=all"])?,

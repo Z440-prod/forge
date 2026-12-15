@@ -33,7 +33,8 @@ const USAGE: &str =
   forge remote-control | plugin | mcp | agents | logs | stop ...   claude's own commands
   forge attach ID                 attach to a background session (also over SSH with ssh -t)
   forge ls                        Claude's sessions and Forge's
-  forge boundary [standard|sealed]  what sessions may reach; `forge sealed ...` for one launch
+  forge lean [CLAUDE ARGS]        a smaller prompt: your instructions, no plugins or MCP servers
+  forge boundary [standard|lean|sealed]  what sessions may reach, for every launch
   forge claude [ARGS]             the official claude with nothing added
 
 The lightweight sandboxed client of 0.2:
@@ -505,6 +506,7 @@ fn dispatch() -> Result<bool> {
         "native" => native(rest, here)?,
         "attach" => attach(rest, here)?,
         "hook" => official::hook_command()?,
+        "lean" => official::launch(Some(official::Boundary::Lean), rest.to_vec())?,
         "sealed" => official::launch(Some(official::Boundary::Sealed), rest.to_vec())?,
         "boundary" => match rest.first() {
             None => println!(
@@ -513,8 +515,8 @@ fn dispatch() -> Result<bool> {
                 official::DIFFERENCE
             ),
             Some(name) => {
-                let boundary =
-                    official::Boundary::parse(name).ok_or("Boundary is standard or sealed")?;
+                let boundary = official::Boundary::parse(name)
+                    .ok_or("Boundary is standard, lean or sealed")?;
                 official::choose(boundary)?;
                 println!("{}", boundary.name());
             }

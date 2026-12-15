@@ -74,16 +74,18 @@ pub fn credential_rules() -> Vec<String> {
         "Read(~/.claude/.credentials.json)",
         "Read(~/.codex/auth.json)",
         "Read(~/.ssh/**)",
-        "Read(**/.env)",
-        "Read(**/.env.*)",
-        "Read(**/id_rsa*)",
-        "Read(**/id_ed25519*)",
-        "Read(**/*.pem)",
-        "Read(**/*.key)",
-        "Read(**/.netrc)",
-        "Read(**/.npmrc)",
-        "Read(**/.pypirc)",
-        "Read(**/*credentials*.json)",
+        "Read(~/.aws/**)",
+        "Read(~/.config/gh/**)",
+        "Read(//**/.env)",
+        "Read(//**/.env.*)",
+        "Read(//**/id_rsa*)",
+        "Read(//**/id_ed25519*)",
+        "Read(//**/*.pem)",
+        "Read(//**/*.key)",
+        "Read(//**/.netrc)",
+        "Read(//**/.npmrc)",
+        "Read(//**/.pypirc)",
+        "Read(//**/*credentials*.json)",
     ]
     .map(str::to_owned)
     .into()
@@ -112,6 +114,11 @@ fn instructions(root: &Path) -> String {
 
 fn guidance(spec: &Spec) -> String {
     guidance_for(spec.root)
+}
+
+/// The instruction files and context policy for a session that loads no settings.
+pub fn lean_guidance(root: &Path) -> String {
+    autorouter_core::context::section() + &instructions(root)
 }
 
 /// What a restricted session is told, since it loads no instruction files itself.

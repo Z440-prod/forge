@@ -198,6 +198,7 @@ mod tests {
         }
         let root = std::env::temp_dir().join(format!("forge-learn-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
+        sandbox::git_read(&root, &["init", "-q"]).unwrap();
         std::fs::write(root.join("value"), "7\n").unwrap();
         let files = ["value".to_owned()];
         assert!(depends_on(&root, "grep -q 7 value", &files).unwrap());

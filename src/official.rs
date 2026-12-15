@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 pub enum Boundary {
     /// The user's own Claude Code: their settings, plugins, commands and permission rules.
     Standard,
+    /// Claude Code with your instruction files and note recall, without your settings, plugins,
+    /// skills or MCP servers: a smaller prompt.
+    Lean,
     /// Claude Code's restricted mode, with commands only inside Forge's sandbox.
     Sealed,
 }
@@ -26,6 +29,7 @@ impl Boundary {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "standard" => Some(Self::Standard),
+            "lean" => Some(Self::Lean),
             "sealed" => Some(Self::Sealed),
             _ => None,
         }
@@ -34,6 +38,7 @@ impl Boundary {
     pub fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",
+            Self::Lean => "lean",
             Self::Sealed => "sealed",
         }
     }
@@ -43,6 +48,8 @@ pub const DIFFERENCE: &str = "\
 standard  Your own Claude Code: your settings, plugins, skills, custom commands, MCP servers and
           Remote Control. Commands run as your user, with your files and network, limited only by
           Claude Code's permission mode and rules (/permissions, /sandbox).
+lean      Your instruction files and note recall, without your settings, plugins, skills, MCP
+          servers or your own permission rules. Commands run as your user. A much smaller prompt.
 sealed    Claude Code's restricted mode. Commands run only in Forge's sandbox (project only, no
           network, no home). Your settings, plugins, custom commands and MCP servers do not load.";
 
@@ -74,7 +81,7 @@ fn authorized() -> Result<Boundary> {
         );
     }
     eprintln!("Forge 0.3 can run Claude Code in one of two ways:\n\n{DIFFERENCE}\n");
-    eprint!("Type standard or sealed (anything else cancels): ");
+    eprint!("Type standard, lean or sealed (anything else cancels): ");
     let mut answer = String::new();
     input.lock().read_line(&mut answer)?;
     let boundary = Boundary::parse(answer.trim()).ok_or("Nothing was chosen")?;
@@ -110,7 +117,8 @@ const SUBCOMMANDS: [&str; 22] = [
 ];
 
 /// Flags that would undo the sealed boundary.
-const UNSEALING: [&str; 10] = [
+const UNSEALING: [&str; 11] = [
+    "--cloud",
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
     "--tools",
@@ -142,8 +150,8 @@ fn hooks(boundary: Boundary) -> Result<Value> {
     events.insert("SessionStart".into(), hook(&forge));
     events.insert("PostToolUse".into(), after.clone());
     events.insert("PostToolUseFailure".into(), after);
-    // Restricted mode skips the user's settings, and with them the hooks that recall their notes.
-    if boundary == Boundary::Sealed {
+    // Lean and sealed skip the user's settings, and with them the hooks that recall their notes.
+    if boundary != Boundary::Standard {
         let recall = home()?.join(".local/bin/autorouter");
         if recall.is_file() {
             let run = |event: &str| {
@@ -158,7 +166,13 @@ fn hooks(boundary: Boundary) -> Result<Value> {
 }
 
 fn settings(boundary: Boundary) -> Result<Value> {
-    Ok(json!({"permissions": {"deny": claude::credential_rules()}, "hooks": hooks(boundary)?}))
+    let mut permissions = json!({"deny": claude::credential_rules()});
+    // Sealed commands have no network and see only the project, so asking adds nothing; without
+    // this a `-p` run is refused and retries, and an interactive one prompts for every command.
+    if boundary == Boundary::Sealed {
+        permissions["allow"] = json!(["mcp__forge__run", "mcp__forge__code"]);
+    }
+    Ok(json!({"permissions": permissions, "hooks": hooks(boundary)?}))
 }
 
 /// The user's own `--settings` with Forge's deny rules and hooks added; a later flag would
@@ -221,13 +235,17 @@ pub fn arguments(boundary: Boundary, root: &Path, mut user: Vec<String>) -> Resu
         }
         return Ok(user);
     }
-    if SUBCOMMANDS.contains(&first) {
-        return Ok(user);
-    }
+    // Before the subcommands: `claude agents` takes permission flags too.
     if boundary == Boundary::Sealed
-        && (flag(&user, &UNSEALING) || user.iter().any(|a| a == "bypassPermissions"))
+        && (flag(&user, &UNSEALING)
+            || user
+                .iter()
+                .any(|a| a.rsplit('=').next() == Some("bypassPermissions")))
     {
         return Err("That flag would undo the sealed boundary; see `forge boundary`".into());
+    }
+    if SUBCOMMANDS.contains(&first) {
+        return Ok(user);
     }
     let forge = std::env::current_exe()?.to_string_lossy().into_owned();
     let server = [
@@ -242,11 +260,19 @@ pub fn arguments(boundary: Boundary, root: &Path, mut user: Vec<String>) -> Resu
         Some(theirs) => merge(theirs, &ours),
         None => ours,
     };
-    let mut added = vec![
-        format!("--mcp-config={servers}"),
-        "--settings".into(),
-        settings.to_string(),
-    ];
+    let mut added = vec!["--settings".into(), settings.to_string()];
+    if boundary == Boundary::Lean {
+        if !flag(&user, &["--setting-sources"]) {
+            added.extend(["--setting-sources".into(), String::new()]);
+        }
+        added.extend([
+            "--strict-mcp-config".into(),
+            "--append-system-prompt".into(),
+        ]);
+        added.push(claude::lean_guidance(root));
+    } else {
+        added.insert(0, format!("--mcp-config={servers}"));
+    }
     if boundary == Boundary::Sealed {
         added.extend(
             [
@@ -386,7 +412,8 @@ fn after_command(input: &Value) -> Result<()> {
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
     // Forge's `run` tool reports its exit code in the result; Bash failures are their own event.
-    let tool_failed = input["tool_response"].to_string().contains("\\\"code\\\":")
+    let tool_failed = input["tool_name"] == "mcp__forge__run"
+        && input["tool_response"].to_string().contains("\\\"code\\\":")
         && !input["tool_response"]
             .to_string()
             .contains("\\\"code\\\":0");
@@ -486,11 +513,25 @@ mod tests {
             "--permission-mode bypassPermissions",
             "--settings={}",
             "--tools Bash",
+            "--cloud",
+            "--permission-mode=bypassPermissions",
+            "agents --dangerously-skip-permissions",
             "--mcp-config x.json",
             "remote-control",
         ] {
             assert!(built(Boundary::Sealed, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_lean_client_drops_configuration_but_keeps_the_deny_rules() {
+        let args = built(Boundary::Lean, "--model haiku").unwrap();
+        let after = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
+        assert_eq!(after("--setting-sources"), "");
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(!args.iter().any(|a| a.starts_with("--mcp-config")));
+        assert!(after("--settings").contains(".ssh"));
+        assert!(!after("--settings").contains("\"allow\""));
     }
 
     #[test]

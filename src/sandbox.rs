@@ -1,7 +1,7 @@
 //! Commands and file access confined to one project: Velocity's Bubblewrap line (no network, no
 //! capabilities, cleared environment) over the live working tree.
 
-use crate::util::{Result, clip, shared, state_dir};
+use crate::util::{Result, clip, home, shared, state_dir};
 use autorouter_core::validity::{credential_like, digest};
 use autorouter_runtime::fusion::{git, toolchain};
 use std::io::Read;
@@ -22,7 +22,22 @@ pub struct Ran {
 /// Paths a sandboxed command may read but not change: history, hooks and agent configuration.
 const PROTECTED: [&str; 4] = [".git", ".claude", ".mcp.json", ".codex"];
 
+/// The sandbox and Forge's host-side git queries work on a real repository only. Without its own
+/// `.git`, a command could create one whose settings host git would then run; and a root that
+/// holds the home folder would hand over the whole home.
+pub fn project(root: &Path) -> Result<()> {
+    let real = root.canonicalize()?;
+    if home()?.canonicalize()?.starts_with(&real) {
+        return Err("Forge does not sandbox your home folder; open a project inside it".into());
+    }
+    if !real.join(".git").exists() {
+        return Err("Forge needs the top folder of a git repository (run `git init`)".into());
+    }
+    Ok(())
+}
+
 pub fn argv(root: &Path, command: &[String], seconds: u64, writable: bool) -> Result<Vec<String>> {
+    project(root)?;
     let state = state_dir()?;
     let found = toolchain::discover(root);
     let tools = if found.is_empty() {
@@ -141,7 +156,24 @@ fn collect(
 /// Runs a shell command line inside the sandbox.
 pub fn shell(root: &Path, line: &str, seconds: u64, writable: bool) -> Result<Ran> {
     let command = ["sh".into(), "-c".into(), line.to_owned()];
-    spawn(argv(root, &command, seconds, writable)?, seconds)
+    let args = argv(root, &command, seconds, writable)?;
+    // A protected path that does not exist yet cannot be mounted read-only, so look again after.
+    let absent: Vec<&str> = PROTECTED
+        .into_iter()
+        .filter(|name| root.join(name).symlink_metadata().is_err())
+        .collect();
+    let mut ran = spawn(args, seconds)?;
+    for name in absent {
+        if root.join(name).symlink_metadata().is_ok() {
+            // Set aside rather than deleted: the client may have written it during the command.
+            let aside = format!("{name}.forge-quarantine-{}", std::process::id());
+            std::fs::rename(root.join(name), root.join(&aside))?;
+            ran.output += &format!(
+                "\nforge: {name} may not be created from the sandbox; it was moved to {aside}"
+            );
+        }
+    }
+    Ok(ran)
 }
 
 /// A read-only run in which one project file is empty, to learn whether a command depends on it.
@@ -283,6 +315,7 @@ mod tests {
     fn credential_files_read_as_empty_inside_the_sandbox() {
         let root = std::env::temp_dir().join(format!("forge-hide-{}", std::process::id()));
         std::fs::create_dir_all(root.join("deploy")).unwrap();
+        git_read(&root, &["init", "-q"]).unwrap();
         std::fs::write(root.join(".env"), "KEY=hidden-1").unwrap();
         std::fs::write(root.join("deploy/id_rsa"), "hidden-2").unwrap();
         std::fs::write(root.join("plain.txt"), "visible").unwrap();
@@ -302,6 +335,27 @@ mod tests {
             std::fs::read_to_string(root.join(".env")).unwrap(),
             "KEY=hidden-1"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_command_cannot_plant_configuration_the_host_would_act_on() {
+        let root = std::env::temp_dir().join(format!("forge-plant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(shell(&root, "git init -q", 20, true).is_err());
+        assert!(!root.join(".git").exists());
+        git_read(&root, &["init", "-q"]).unwrap();
+        let ran = shell(
+            &root,
+            "mkdir .claude && echo {} > .claude/settings.local.json",
+            20,
+            true,
+        )
+        .unwrap();
+        assert!(!root.join(".claude").exists(), "{}", ran.output);
+        assert!(ran.output.contains("may not be created"), "{}", ran.output);
+        assert!(project(&home().unwrap()).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
